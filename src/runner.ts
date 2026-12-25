@@ -5,7 +5,7 @@ import { settings } from './config';
 import { relative, type Report } from './report';
 import { UsingResolver } from './resolver';
 import { projectRootFor, type ProjectRoots } from './scopes';
-import { contextOf, waitForDiagnosticsSettled, type SettleOptions } from './vscodeUtil';
+import { contextOf, waitForDiagnosticsSettled } from './vscodeUtil';
 
 export type AmbiguityPolicy = 'ask' | 'skip';
 
@@ -15,17 +15,6 @@ export interface RunOptions {
   maxPasses: number;
   token: vscode.CancellationToken;
   onProgress?: (message: string) => void;
-  /** How long to wait for the compiler between passes. */
-  settle?: SettleOptions;
-  /**
-   * Only look at errors that name the missing object or sit next to `::`, without asking the AL server about
-   * the rest. Used when saving, where asking about every undeclared variable on every save would be wasteful.
-   */
-  objectReferencesOnly?: boolean;
-  /** Do not log errors for which the server offers no using fix. */
-  quietUnresolved?: boolean;
-  /** Where log lines go. Defaults to the output channel. */
-  log?: (line: string) => void;
 }
 
 export interface RunResult {
@@ -57,10 +46,10 @@ interface RunState {
   choices: Map<string, string | undefined>;
   noted: Set<string>;
   result: RunResult;
-  log: (line: string) => void;
 }
 
-const DEFAULT_SETTLE: SettleOptions = { firstChangeMs: 20_000, quietMs: 2_500, hardMs: 120_000 };
+/** How long to wait for the compiler between passes. */
+const SETTLE = { firstChangeMs: 20_000, quietMs: 2_500, hardMs: 120_000 };
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -76,18 +65,33 @@ function describe(error: unknown): string {
  */
 export class Runner {
   private tail: Promise<unknown> = Promise.resolve();
+  private runs = 0;
 
   constructor(
     private readonly report: Report,
     private readonly projectRoots: ProjectRoots,
   ) {}
 
+  /** True while a run is working or waiting for its turn. */
+  get busy(): boolean {
+    return this.runs > 0;
+  }
+
+  async run(options: RunOptions): Promise<RunResult> {
+    this.runs++;
+    try {
+      return await this.exclusive(() => this.runNow(options));
+    } finally {
+      this.runs--;
+    }
+  }
+
   /**
-   * Runs are queued, never interleaved: a save that arrives while a command is working on the same file
-   * waits for it, so two runs cannot plan the same using twice.
+   * Edits are queued, never interleaved: a save that arrives while a command is working on the same file
+   * waits for it, so the same using cannot be planned twice.
    */
-  run(options: RunOptions): Promise<RunResult> {
-    const next = this.tail.then(() => this.runNow(options));
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(work);
     this.tail = next.catch(() => undefined);
     return next;
   }
@@ -99,7 +103,6 @@ export class Runner {
       codes: new Map(),
       choices: new Map(),
       noted: new Set(),
-      log: options.log ?? ((line) => this.report.line(line)),
       result: {
         matched: 0,
         filesChanged: 0,
@@ -134,7 +137,7 @@ export class Runner {
         }
         if (applied.error) {
           result.failed++;
-          state.log(`  ! ${relative(plan.uri)}: ${applied.error}`);
+          this.report.line(`  ! ${relative(plan.uri)}: ${applied.error}`);
           continue;
         }
         if (applied.added.length === 0) continue;
@@ -142,13 +145,13 @@ export class Runner {
         changed.add(plan.uri.toString());
         result.usingsAdded += applied.added.length;
         if (applied.via === 'editor') result.leftUnsaved++;
-        state.log(`  + ${relative(plan.uri)}: ${applied.added.map((n) => `using ${n};`).join(' ')}`);
+        this.report.line(`  + ${relative(plan.uri)}: ${applied.added.map((n) => `using ${n};`).join(' ')}`);
       }
       if (touched.length === 0) break;
 
       if (pass < options.maxPasses && !options.token.isCancellationRequested) {
         options.onProgress?.('Waiting for the AL compiler...');
-        await waitForDiagnosticsSettled(touched, options.settle ?? DEFAULT_SETTLE, options.token);
+        await waitForDiagnosticsSettled(touched, SETTLE, options.token);
       }
     }
 
@@ -194,15 +197,13 @@ export class Runner {
           let scope = projectKey;
           if (!isSelfDescribing(diagnostic.code)) {
             doc ??= await vscode.workspace.openTextDocument(uri);
-            const context = contextOf(doc, diagnostic.range);
-            if (context === '' && options.objectReferencesOnly) continue;
-            scope = `${projectKey}|${context}`;
+            scope = `${projectKey}|${contextOf(doc, diagnostic.range)}`;
           }
           state.result.matched++;
 
           const candidates = await state.resolver.candidates(uri, diagnostic, scope);
           if (candidates.length === 0) {
-            this.note(state, 'unresolved', uri, diagnostic.message, options.quietUnresolved ? undefined : `no Add 'using' fix offered for "${diagnostic.message}"`);
+            this.note(state, 'unresolved', uri, diagnostic.message, `no Add 'using' fix offered for "${diagnostic.message}"`);
           } else if (candidates.length === 1) {
             namespaces.add(candidates[0] as string);
           } else {
@@ -217,7 +218,7 @@ export class Runner {
       } catch (error) {
         // For example a stale diagnostic of a file that was deleted. Skip the file, keep going.
         state.result.failed++;
-        state.log(`  ! ${relative(uri)}: ${describe(error)}`);
+        this.report.line(`  ! ${relative(uri)}: ${describe(error)}`);
         continue;
       }
       if (namespaces.size > 0) plans.push({ uri, namespaces: [...namespaces] });
@@ -243,12 +244,12 @@ export class Runner {
     return picked;
   }
 
-  /** Counts each skipped item once, even if later passes see it again, and logs it when there is a text. */
-  private note(state: RunState, kind: 'ambiguous' | 'unresolved', uri: vscode.Uri, message: string, text: string | undefined): void {
+  /** Counts and logs each skipped item once, even if later passes see it again. */
+  private note(state: RunState, kind: 'ambiguous' | 'unresolved', uri: vscode.Uri, message: string, text: string): void {
     const key = `${kind}|${uri.toString()}|${message}`;
     if (state.noted.has(key)) return;
     state.noted.add(key);
     state.result[kind]++;
-    if (text !== undefined) state.log(`  ? ${relative(uri)}: ${text}`);
+    this.report.line(`  ? ${relative(uri)}: ${text}`);
   }
 }

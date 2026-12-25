@@ -17,7 +17,7 @@ every time you save.
 | … **in Workspace** | Every AL project in the open workspace |
 | Right click an `.al` file or a folder in the Explorer → **Add Missing AL Usings** | The selected files and folders |
 | Quick Fix (light bulb) on a missing-name error → **Add all missing usings in this file** | The current file |
-| Setting `alAutoUsing.addOnSave` | Every time you save an AL file (`Ctrl+S`): the usings are added and the file is saved again, about 3 seconds later when AL has already shown the error |
+| Setting `alAutoUsing.addOnSave` | Every time you save an AL file (`Ctrl+S`): the missing usings are written in that same save, usually in less than a second |
 
 ## Which errors it fixes
 
@@ -64,6 +64,17 @@ overlap.
   to be asked instead).
 - A file that cannot be read or written (read-only, not UTF-8) is reported and skipped; the rest of the run continues.
 
+### On save
+
+AL reports an error about a second after the last key press, and saving a file does not make it report anything new. So with
+`alAutoUsing.addOnSave` the extension does not wait for errors. It asks the AL server about a name when you stop typing for a
+moment, and about what is still open when you press `Ctrl+S`.
+
+- The save waits up to 0.7 seconds for the last answers, and the usings are written in that same save.
+- If AL needs more time, the file is saved first. The usings follow when the answer is there, and the file is saved a second
+  time. This mostly happens on the first save after AL has started.
+- What you type after `Ctrl+S` is not saved for you.
+
 ## Settings
 
 All settings can be set per folder, so each AL project in a multi-root workspace can have its own values.
@@ -84,7 +95,11 @@ All settings can be set per folder, so each AL project in a multi-root workspace
   that wording the extension finds nothing to add.
 - On save, an `AL0118` error is only looked at when it sits next to `::` (an object reference). The commands ask the AL
   server about every `AL0118`.
-- If another extension renames or moves the file while saving it, nothing is added on that save. Save once more.
+- If another extension renames or moves the file right after a save, usings that could not be part of that save are not
+  added. Save once more.
+- On save, the extension talks to the AL server through the AL Language extension. That is not a documented interface. If it
+  is ever gone, the extension uses VS Code's quick fixes instead: the same answers, but slower when you have more AL
+  extensions installed, because VS Code asks all of them.
 - Not measured on very large projects yet. A project-wide run asks the server once per missing object, not once per file,
   and can be cancelled.
 

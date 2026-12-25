@@ -2,7 +2,7 @@
   "name": "al-add-usings",
   "displayName": "AL Add Usings",
   "description": "Add every missing 'using' to your AL files in one go: active file, folder, project or workspace.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "khiemnguyen812",
   "license": "MIT",
   "engines": {
@@ -105,7 +105,7 @@
           "type": "boolean",
           "default": false,
           "scope": "resource",
-          "markdownDescription": "When an AL file is saved, add its missing `using` statements and save it again. A name that exists in several namespaces is never guessed; it is only listed in the output channel."
+          "markdownDescription": "When an AL file is saved, add its missing `using` statements in the same save. A name that exists in several namespaces is never guessed; it is only listed in the output channel."
         },
         "alAutoUsing.diagnosticCodes": {
           "type": "array",

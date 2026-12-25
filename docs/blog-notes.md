@@ -70,6 +70,33 @@ My first test project had two tables named `Fx Dup` in two namespaces of the SAM
   lookup was not needed. I removed it. Lesson: build the fixture from a case that can happen in a real app before drawing
   conclusions from it.
 
+## Adding on save took 3 seconds. Why, and what changed
+
+Measured with VS Code 1.151 and AL 18.1 on a copy of a real project: 301 AL files, code analyzers on, format on save on, the
+AL Language extension and five other AL extensions installed. From `Ctrl+S` to a saved file with the usings:
+
+| | 0.2.0 | 0.3.0 |
+| --- | --- | --- |
+| The error was on screen | OLD_KNOWN | NEW_KNOWN |
+| New names typed, saved at once | OLD_TYPED | NEW_TYPED |
+| Using lines deleted, saved at once | OLD_ATONCE | NEW_ATONCE |
+| Nothing is missing | OLD_CLEAN | NEW_CLEAN |
+
+1. **A save makes AL report nothing.** An error appears 1.0 to 1.1 seconds after the last *edit*. Version 0.2.0 waited 1.5
+   seconds for a report after the save, and then one more second for silence. That report never came. Most of the 3 seconds
+   was this wait.
+2. **AL answers before it reports.** `textDocument/codeAction` on `Record Customer` returns
+   `Add 'using Microsoft.Sales.Customer;'` right after the key press, a second before `AL0185` is on screen. So there is no
+   need to wait for the error, only for the answer (0.1 to 0.2 seconds).
+3. **`vscode.executeCodeActionProvider` asks every extension.** For 7 names it took 2.0 to 3.3 seconds. The same 7 questions
+   straight to the AL server took 0.3 seconds, with the same answers. The AL extension hands out its client
+   (`extensions.getExtension('ms-dynamics-smb.al').exports.getLanguageClient()`). I found no documentation for it, so the
+   extension falls back to the VS Code command, and a "canary" end-to-end test is there to notice.
+4. **The edit can be part of the save.** `onWillSaveTextDocument` with `waitUntil(edits)`: one save instead of two. VS Code
+   gives all listeners together 1.5 seconds, and ignores a listener that fails more than three times.
+5. **The first question of a session is slow**: 1.2 to 1.7 seconds. Asking about a name that is fine does not help, asking for
+   a list of suggestions does, because AL needs the same names for it. The extension does that once when you open a file.
+
 ## What the extension does with this
 
 - Reads the namespaces from the server's own `Add 'using X;'` titles. More than one for the same error means ambiguous: a

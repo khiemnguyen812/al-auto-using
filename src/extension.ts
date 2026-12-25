@@ -1,10 +1,11 @@
 import * as vscode from 'vscode';
 import { FIX_ALL_TITLE } from './alDiagnostics';
 import { settings } from './config';
+import { UsingsOnSave } from './onSave';
 import { Report } from './report';
 import { Runner, type AmbiguityPolicy, type RunResult } from './runner';
 import { dedupe, findAlFilesIn, findAlFilesInWorkspace, ProjectRoots, projectRootFor } from './scopes';
-import { looksLikeMissingUsing, waitForDiagnosticsSettled } from './vscodeUtil';
+import { looksLikeMissingUsing } from './vscodeUtil';
 
 const FIX_FILE_COMMAND = 'alAutoUsing.addInActiveFile';
 
@@ -41,75 +42,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const report = new Report();
   const projectRoots = new ProjectRoots();
   const runner = new Runner(report, projectRoots);
-  /** True while a command is running. Commands do not overlap; saves wait in the runner's queue. */
+  /** True while a command is running. Commands do not overlap. */
   let busy = false;
-  /** Files whose on-save cycle is running right now. */
-  const inFlightSaves = new Set<string>();
-  /** Files the user saved again while their cycle was running: look at them once more afterwards. */
-  const saveAgain = new Set<string>();
-  /** Files we are saving ourselves. Their save event must not start another cycle. */
-  const selfSaves = new Set<string>();
 
   context.subscriptions.push(report, projectRoots);
-
-  /**
-   * One on-save cycle: add the missing usings, save the file right away, and repeat while the compiler
-   * keeps revealing more. Saving after each pass means the file is never left unsaved while we wait.
-   * It writes to the output channel only when it has something to say.
-   */
-  async function addUsingsAfterSave(doc: vscode.TextDocument, key: string): Promise<void> {
-    const cts = new vscode.CancellationTokenSource();
-    const codes = settings.diagnosticCodes(doc.uri);
-    const hasCandidates = (): boolean => vscode.languages.getDiagnostics(doc.uri).some((d) => looksLikeMissingUsing(doc, d, codes));
-    let announced = false;
-    const log = (line: string): void => {
-      if (!announced) {
-        report.begin(`on save: ${vscode.workspace.asRelativePath(doc.uri)}`);
-        announced = true;
-      }
-      report.line(line);
-    };
-
-    try {
-      let added = 0;
-      const passes = settings.maxPasses(doc.uri);
-      for (let pass = 1; pass <= passes; pass++) {
-        // AL compiles while you type, so the error is usually reported already and a short wait is enough.
-        // If it is not, give the compiler time to report the file we just saved.
-        const reported = pass === 1 && hasCandidates();
-        await waitForDiagnosticsSettled([doc.uri], { firstChangeMs: reported ? 1_500 : 6_000, quietMs: 1_000, hardMs: 30_000 });
-
-        // The usual save: nothing is missing. Do no work and stay silent.
-        if (doc.isClosed || !hasCandidates()) break;
-        const result = await runner.run({
-          uris: [doc.uri],
-          ambiguity: 'skip',
-          maxPasses: 1,
-          token: cts.token,
-          objectReferencesOnly: true,
-          quietUnresolved: true,
-          log,
-        });
-        if (result.usingsAdded === 0) break;
-        added += result.usingsAdded;
-        if (doc.isDirty) {
-          selfSaves.add(key);
-          try {
-            await doc.save();
-          } finally {
-            selfSaves.delete(key);
-          }
-        }
-      }
-      if (added > 0) {
-        vscode.window.setStatusBarMessage(`AL Auto Using: added ${added} using(s) to ${vscode.workspace.asRelativePath(doc.uri)}`, 5_000);
-      }
-    } catch (error) {
-      log(`  ! on save failed: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      cts.dispose();
-    }
-  }
 
   /** Runs the fix with a cancellable progress notification and shows a summary. */
   async function execute(
@@ -227,27 +163,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // Optional: add missing usings when an AL file is saved. Never asks, never shows a dialog.
-    vscode.workspace.onDidSaveTextDocument(async (doc) => {
-      if (doc.languageId !== 'al') return;
-      if (!settings.addOnSave(doc.uri)) return;
-
-      const key = doc.uri.toString();
-      if (selfSaves.delete(key)) return; // the save we triggered ourselves
-      if (inFlightSaves.has(key)) {
-        saveAgain.add(key); // never drop a save: look at the file again when the current cycle ends
-        return;
-      }
-
-      inFlightSaves.add(key);
-      try {
-        do {
-          saveAgain.delete(key);
-          await addUsingsAfterSave(doc, key);
-        } while (saveAgain.has(key));
-      } finally {
-        inFlightSaves.delete(key);
-      }
-    }),
+    new UsingsOnSave(runner, report),
   );
 }
 
