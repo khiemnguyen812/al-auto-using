@@ -70,10 +70,15 @@ AL reports an error about a second after the last key press, and saving a file d
 `alAutoUsing.addOnSave` the extension does not wait for errors. It asks the AL server about a name when you stop typing for a
 moment, and about what is still open when you press `Ctrl+S`.
 
-- The save waits up to 0.7 seconds for the last answers, and the usings are written in that same save.
+- The save waits up to a second for the last answers, and the usings are written in that same save.
 - If AL needs more time, the file is saved first. The usings follow when the answer is there, and the file is saved a second
-  time. This mostly happens on the first save after AL has started.
-- What you type after `Ctrl+S` is not saved for you.
+  time. This can happen while AL is still loading the project.
+- If you go on typing right after `Ctrl+S`, the usings are added in the editor, but the file is not saved a second time. They
+  are written with your next save.
+- VS Code drops a save without a message when you press a key while it formats the file. If that happens to a save that had to
+  wait for the usings, the extension saves the file again when you have not typed for a second.
+- With `"files.autoSave": "afterDelay"` the usings are added when you have not typed for 1.5 seconds after an automatic save,
+  so a name that you are still typing is left alone.
 
 ## Settings
 

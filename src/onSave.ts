@@ -4,13 +4,16 @@ import { applyNamespaces } from './applier';
 import { settings } from './config';
 import { findReferences, losesImport, uncheckedReferences, type Reference } from './references';
 import { relative, type Report } from './report';
-import { askServer, preloadNames } from './resolver';
+import { askServer, warmUpServer } from './resolver';
 import type { Runner } from './runner';
 import { nameKey, parseHeader, planInsertions } from './usings';
 import { contextOf, delay, looksLikeMissingUsing } from './vscodeUtil';
 
-/** How long a save may wait for the AL server. VS Code itself stops waiting for a listener after 1500 ms. */
-const HOLD_SAVE_MS = 700;
+/**
+ * How long a save may wait for the AL server. VS Code itself stops waiting for a listener after 1500 ms. Less does not get the
+ * file saved any sooner, because the server can only format it when it is done with our question.
+ */
+const HOLD_SAVE_MS = 1_000;
 /** AL reports one second after the last edit (measured with AL 18.1). A report that comes sooner is about older text. */
 const REPORT_DELAY_MS = 900;
 /** A pause in typing of this length is the moment to ask about new names, so the answers are there on Ctrl+S. */
@@ -27,8 +30,14 @@ const MAX_IN_ADVANCE = 25;
 const ANSWER_TIMEOUT_MS = 20_000;
 /** At how many places in the file we ask about the same name. A name that is fine takes a millisecond for each. */
 const MAX_PLACES = 5;
-/** How often we try `preloadNames` again in one session. */
-const MAX_PRELOAD_RETRIES = 10;
+/** After this time without an edit, a save that waited for us and was not done counts as dropped. */
+const DROPPED_SAVE_MS = 1_000;
+/** How often we repeat a save that was dropped. */
+const MAX_SAVE_RETRIES = 3;
+/** How often we ask again after a save because something changed while we were asking. */
+const MAX_ROUNDS = 3;
+/** How often we try `warmUpServer` again in one session. */
+const MAX_WARM_UP_RETRIES = 10;
 
 /** A name that may need a using. */
 interface Question {
@@ -50,6 +59,8 @@ interface Asked {
   at: number;
   /** The lines that had the name in them at that time. */
   code: string;
+  /** False while the question waits for its turn. */
+  sent: boolean;
   /** Settles when the answer is in `namespaces`. Never rejects. */
   answer: Promise<void>;
   /** One namespace is a fix. Several mean that the name is ambiguous, none that it is not a missing using. */
@@ -58,9 +69,10 @@ interface Asked {
 
 /** A save that is going on, or that has just been done. */
 interface Saving {
+  startedAt: number;
   /** True when VS Code saves the file by itself, because of `files.autoSave`. */
   automatic: boolean;
-  /** True when the user typed on before the file was saved. */
+  /** True when the user was still typing when the file was saved. */
   typedOn: boolean;
   /** The usings that were handed to VS Code as part of the save. */
   offered: string[];
@@ -83,6 +95,10 @@ interface FileState {
   saving: Saving;
   /** Called at the next edit. */
   onNextEdit?: () => void;
+  /** Runs out when a save that waited for us is not done, see `expectSave`. */
+  saveCheck?: ReturnType<typeof setTimeout>;
+  /** How often we repeated a save since the last one that was done. */
+  saveRetries: number;
   /** True while we edit the file ourselves. */
   editing: boolean;
   /** Ends the work that is left from the previous save. */
@@ -111,9 +127,9 @@ export class UsingsOnSave implements vscode.Disposable {
    * can do something else in between, such as completion.
    */
   private queue: Promise<void> = Promise.resolve();
-  /** The projects for which `preloadNames` was called. */
-  private readonly preloaded = new Set<string>();
-  private preloadRetries = 0;
+  /** The projects for which `warmUpServer` was called. */
+  private readonly warmedUp = new Set<string>();
+  private warmUpRetries = 0;
   private readonly disposables: vscode.Disposable[];
 
   constructor(
@@ -155,6 +171,7 @@ export class UsingsOnSave implements vscode.Disposable {
         editedAt: 0,
         reportedAt: -Infinity,
         saving: newSaving(),
+        saveRetries: 0,
         editing: false,
       };
       this.files.set(key, state);
@@ -168,6 +185,7 @@ export class UsingsOnSave implements vscode.Disposable {
     const state = this.files.get(key);
     if (state?.doc !== doc) return;
     clearTimeout(state.pause);
+    clearTimeout(state.saveCheck);
     state.cycle?.cancel();
     this.files.delete(key);
   }
@@ -177,6 +195,7 @@ export class UsingsOnSave implements vscode.Disposable {
     if (!state || e.contentChanges.length === 0) return;
     state.editedAt = Date.now();
     state.onNextEdit?.();
+    if (state.saveCheck) this.expectSave(state);
     clearTimeout(state.pause);
     state.pause = setTimeout(() => this.askInAdvance(state), TYPING_PAUSE_MS);
   }
@@ -190,7 +209,7 @@ export class UsingsOnSave implements vscode.Disposable {
       this.askInAdvance(state);
       this.reports.fire(state);
     }
-    void this.preload();
+    void this.warmUp();
   }
 
   /** Another file may have changed since this one was last on screen, so earlier answers no longer count. */
@@ -199,24 +218,24 @@ export class UsingsOnSave implements vscode.Disposable {
     if (!state) return;
     forgetAnswers(state);
     this.askInAdvance(state);
-    void this.preload();
+    void this.warmUp();
   }
 
   /**
    * Keeps the first save from being slower than the others. A server that is still loading the project may answer right away
    * that it has no names, so we try again when it starts to report.
    */
-  private async preload(): Promise<void> {
+  private async warmUp(): Promise<void> {
     const doc = vscode.window.activeTextEditor?.document;
     if (!doc || !this.stateOf(doc)) return;
     const project = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.toString() ?? '';
-    const [reference] = this.preloaded.has(project) ? [] : findReferences(doc.getText());
+    const [reference] = this.warmedUp.has(project) ? [] : findReferences(doc.getText());
     if (!reference) return;
-    this.preloaded.add(project);
+    this.warmedUp.add(project);
     const { line, start, end } = reference;
     const name = doc.getText(new vscode.Range(line, start, line, end)).search(/"|[^\s"]+$/);
-    if (await preloadNames(doc.uri, new vscode.Position(line, start + name))) return;
-    if (this.preloadRetries++ < MAX_PRELOAD_RETRIES) this.preloaded.delete(project);
+    if (await warmUpServer(doc.uri, new vscode.Position(line, start + name))) return;
+    if (this.warmUpRetries++ < MAX_WARM_UP_RETRIES) this.warmedUp.delete(project);
   }
 
   /** Reads what AL reports for the file now. A name we have asked about before keeps its answer. */
@@ -267,19 +286,24 @@ export class UsingsOnSave implements vscode.Disposable {
     const places = question.places.map((range) => ({ range, source: doc.getText(range) }));
     const answer = this.queue.then(async () => {
       if (question.asked !== asked) return; // Nobody waits for it any more.
+      asked.sent = true;
       asked.namespaces = await lookUp(doc, places);
       if (!asked.namespaces && question.asked === asked) question.asked = undefined;
     });
-    const asked: Asked = { at: Date.now(), code: question.code, answer };
+    const asked: Asked = { at: Date.now(), code: question.code, sent: false, answer };
     this.queue = answer;
     question.asked = asked;
   }
 
   /** Everything in the file that may need a using. Most of it usually has an answer already. */
   private questionsFor(state: FileState): Question[] {
-    const { doc, checkedText, errors, newNames } = state;
+    const { doc, errors, newNames } = state;
     const text = doc.getText();
-    if (losesImport(state.lastText, text)) forgetAnswers(state);
+    if (losesImport(state.lastText, text)) {
+      // Now any name in the file can be missing, also one that was fine before.
+      forgetAnswers(state);
+      state.checkedText = '';
+    }
     state.lastText = text;
 
     const questions: Question[] = [];
@@ -289,7 +313,7 @@ export class UsingsOnSave implements vscode.Disposable {
     };
 
     // The errors are about the text before the last edits, so look where the names are now. They can also be gone.
-    const names = uncheckedReferences(checkedText, text, errors);
+    const names = uncheckedReferences(state.checkedText, text, errors);
     const codes = settings.diagnosticCodes(doc.uri);
     for (const [key, references] of names) {
       if (!errors.has(key) && !references.some(({ code }) => matchesCode(code, codes))) continue;
@@ -312,26 +336,48 @@ export class UsingsOnSave implements vscode.Disposable {
     const state = this.stateOf(event.document);
     if (!state || this.ownSaves.has(event.document.uri.toString())) return;
     state.cycle?.cancel();
+    stopSaveCheck(state);
     state.saving = newSaving(event.reason === vscode.TextDocumentSaveReason.AfterDelay);
     // Usings are being added to the file at this very moment. What is still missing then is added after the save.
     if (state.saving.automatic || state.editing || this.runner.busy) return;
     const questions = this.questionsFor(state);
-    if (questions.length > 0) event.waitUntil(this.editsFor(state, questions));
+    if (questions.length > 0) event.waitUntil(this.editsFor(state, questions).finally(() => this.expectSave(state)));
+  }
+
+  /**
+   * VS Code formats the file as part of a save (the AL extension turns that on), and a key press during that makes it drop the
+   * whole save without a message. Nobody types that fast after Ctrl+S, unless the save had to wait for us. So when it is
+   * dropped, save again once the user stops typing.
+   */
+  private expectSave(state: FileState): void {
+    const { doc } = state;
+    clearTimeout(state.saveCheck);
+    state.saveCheck = setTimeout(() => {
+      state.saveCheck = undefined;
+      if (!doc.isDirty || doc.isClosed) return;
+      // Without an edit there is another reason, such as a file that is read-only. VS Code has told the user about that.
+      if (state.editedAt < state.saving.startedAt || state.saveRetries >= MAX_SAVE_RETRIES) return;
+      state.saveRetries++;
+      // VS Code ignores this one when it is still working on the first one. So keep checking.
+      this.expectSave(state);
+      doc.save().then(undefined, () => undefined);
+    }, DROPPED_SAVE_MS);
   }
 
   private async editsFor(state: FileState, questions: readonly Question[]): Promise<vscode.TextEdit[]> {
     const { doc, saving } = state;
     const { version } = doc;
-    await Promise.race([this.ask(state, questions), delay(HOLD_SAVE_MS)]);
-    saving.typedOn = doc.version !== version;
-    if (saving.typedOn) {
-      // VS Code ignores our edits when the user has typed on. Next it formats the file, and a key press during that makes it
-      // drop the whole save. So give the server nothing else to do, and let the formatting start right after a key press.
+    const nextEdit = (): Promise<void> => new Promise((resolve) => (state.onNextEdit = resolve));
+    await Promise.race([this.ask(state, questions), nextEdit(), delay(HOLD_SAVE_MS)]);
+    if (doc.version !== version) {
+      // The user types on, so VS Code would ignore our edits. Next it formats the file, and a key press during that makes it drop
+      // the save, see `expectSave`. So give the server nothing else to do, and let the formatting start right after a key press.
       for (const question of questions) {
-        if (!question.asked?.namespaces) question.asked = undefined;
+        if (!question.asked?.sent) question.asked = undefined;
       }
-      const nextEdit = this.queue.then(() => new Promise<void>((resolve) => (state.onNextEdit = resolve)));
-      await Promise.race([nextEdit, delay(TYPING_PAUSE_MS)]);
+      const typed = doc.version;
+      await Promise.race([this.queue.then(nextEdit), delay(TYPING_PAUSE_MS)]);
+      saving.typedOn = doc.version !== typed;
       return [];
     }
 
@@ -344,6 +390,8 @@ export class UsingsOnSave implements vscode.Disposable {
     if (this.ownSaves.delete(doc.uri.toString())) return;
     const state = this.stateOf(doc);
     if (!state) return;
+    stopSaveCheck(state);
+    state.saveRetries = 0;
     state.cycle?.cancel();
     const cycle = new vscode.CancellationTokenSource();
     state.cycle = cycle;
@@ -390,11 +438,10 @@ export class UsingsOnSave implements vscode.Disposable {
     const passes = settings.maxPasses(doc.uri);
     for (let pass = 1; pass <= passes; ) {
       let questions = this.questionsFor(state);
-      await this.ask(state, questions);
-      if (questions.some(({ asked }) => !asked?.namespaces)) {
-        // The code moved while we were asking, for example because of the usings that went into the save.
-        questions = this.questionsFor(state);
+      for (let round = 1; round <= MAX_ROUNDS && !questions.every(isAnswered); round++) {
         await this.ask(state, questions);
+        // Meanwhile the text can have changed, and AL can have reported more.
+        questions = this.questionsFor(state);
       }
       if (token.isCancellationRequested || doc.isClosed) return;
 
@@ -483,7 +530,12 @@ export class UsingsOnSave implements vscode.Disposable {
 }
 
 function newSaving(automatic = false): Saving {
-  return { automatic, typedOn: false, offered: [] };
+  return { startedAt: Date.now(), automatic, typedOn: false, offered: [] };
+}
+
+function stopSaveCheck(state: FileState): void {
+  clearTimeout(state.saveCheck);
+  state.saveCheck = undefined;
 }
 
 function newQuestion(): Question {
@@ -534,7 +586,11 @@ function isUpToDate({ asked, code }: Question): boolean {
   return !asked.namespaces?.length || Date.now() - asked.at < ANSWER_LIFETIME_MS;
 }
 
+function isAnswered(question: Question): boolean {
+  return isUpToDate(question) && question.asked?.namespaces !== undefined;
+}
+
 /** A name that exists in several namespaces is never guessed. */
 function certainNamespaces(questions: readonly Question[]): string[] {
-  return questions.flatMap(({ asked }) => (asked?.namespaces?.length === 1 ? asked.namespaces : []));
+  return questions.filter(isAnswered).flatMap(({ asked }) => (asked?.namespaces?.length === 1 ? asked.namespaces : []));
 }

@@ -40,6 +40,11 @@ function set(section: string, name: string, value: unknown): Thenable<void> {
 
 const setAddOnSave = (on: boolean): Thenable<void> => set('alAutoUsing', 'addOnSave', on);
 
+/** An editor setting for AL files only. The AL extension brings some of its own, such as `formatOnSave`. */
+function setForAl(name: string, value: unknown): Thenable<void> {
+  return vscode.workspace.getConfiguration('editor', { languageId: 'al' }).update(name, value, vscode.ConfigurationTarget.Workspace, true);
+}
+
 async function type(doc: vscode.TextDocument, text: string): Promise<void> {
   const editor = await vscode.window.showTextDocument(doc);
   await editor.edit((edit) => edit.replace(new vscode.Range(0, 0, doc.lineCount, 0), text));
@@ -99,6 +104,16 @@ function alClient(): AlClient {
   assert.ok(al, 'the AL extension is not installed');
   return al.exports.getLanguageClient();
 }
+
+/**
+ * The answer comes later. The question itself has to go out at once: the server never answers one about a place that is gone from
+ * the text by then.
+ */
+const slowAnswers = (ms: number) => async (ask: () => Promise<unknown>): Promise<unknown> => {
+  const answer = await ask();
+  await sleep(ms);
+  return answer;
+};
 
 /** Runs a test with something between the extension and the AL server. */
 async function withClient(handler: (ask: () => Promise<unknown>) => Promise<unknown>, test: () => Promise<void>): Promise<void> {
@@ -347,7 +362,7 @@ describe('adding usings on save with the real AL language server', function () {
     const parameters = 'var Itm: Record Item';
     const doc = await startWith(codeunit(''));
     await withClient(
-      (ask) => sleep(2_500).then(ask),
+      slowAnswers(2_500),
       async () => {
         await type(doc, codeunit(parameters));
         const saved = await pressCtrlS(doc, ['Microsoft.Inventory.Item']);
@@ -363,7 +378,7 @@ describe('adding usings on save with the real AL language server', function () {
     const text = codeunit('var Bank: Record "Bank Account"');
     const doc = await startWith(codeunit(''));
     await withClient(
-      (ask) => sleep(2_500).then(ask),
+      slowAnswers(2_500),
       async () => {
         await type(doc, text);
         await vscode.commands.executeCommand('workbench.action.files.save');
@@ -382,11 +397,13 @@ describe('adding usings on save with the real AL language server', function () {
   it('typing on right after Ctrl+S: the using is added, and the new text is not saved', async function () {
     const parameters = 'var Res: Record Resource';
     const doc = await startWith(codeunit(''));
+    // With this on, VS Code may drop the save: see the test after the next one.
+    await setForAl('formatOnSave', false);
     let saves = 0;
     const listener = vscode.workspace.onDidSaveTextDocument((saved) => saved === doc && saves++);
     try {
       await withClient(
-        (ask) => sleep(400).then(ask),
+        slowAnswers(400),
         async () => {
           await type(doc, codeunit(parameters));
           const save = vscode.commands.executeCommand('workbench.action.files.save');
@@ -406,7 +423,62 @@ describe('adding usings on save with the real AL language server', function () {
       );
     } finally {
       listener.dispose();
+      await setForAl('formatOnSave', undefined);
       await vscode.commands.executeCommand('workbench.action.files.revert');
+    }
+  });
+
+  it('one more edit right after Ctrl+S: the using and the edit are both saved', async function () {
+    const parameters = 'var Contact: Record Contact';
+    const doc = await startWith(codeunit(''));
+    await withClient(
+      slowAnswers(400),
+      async () => {
+        await type(doc, codeunit(parameters));
+        const save = vscode.commands.executeCommand('workbench.action.files.save');
+        await sleep(150); // The save is waiting for the answer now.
+        const editor = vscode.window.activeTextEditor as vscode.TextEditor;
+        await editor.edit((edit) => edit.insert(doc.lineAt(doc.lineCount - 1).range.end, '// one more'));
+        await save;
+        const text = `${codeunit(parameters, ['Microsoft.CRM.Contact'])}// one more`;
+        await waitFor('the using and the edit to be saved', () => onDisk() === text && !doc.isDirty, 5_000, 10);
+      },
+    );
+  });
+
+  it('VS Code drops the save because of a key press while it formats the file: the save is done again', async function () {
+    const parameters = 'var Curr: Record Currency';
+    const doc = await startWith(codeunit(''));
+    let formatting = false;
+    let saves = 0;
+    // Gives up when the text changes, like the formatter of the AL extension, but takes longer.
+    const formatter = vscode.languages.registerDocumentFormattingEditProvider('al', {
+      async provideDocumentFormattingEdits(_doc, _options, token) {
+        formatting = true;
+        await sleep(400);
+        if (token.isCancellationRequested) throw new vscode.CancellationError();
+        return [];
+      },
+    });
+    const listener = vscode.workspace.onDidSaveTextDocument((saved) => saved === doc && saves++);
+    await setForAl('defaultFormatter', 'khiemnguyen812.al-add-usings');
+    try {
+      await type(doc, codeunit(parameters));
+      const save = vscode.commands.executeCommand('workbench.action.files.save');
+      await waitFor('VS Code to format the file', () => formatting, 5_000, 5);
+      const editor = vscode.window.activeTextEditor as vscode.TextEditor;
+      await editor.edit((edit) => edit.insert(doc.lineAt(doc.lineCount - 1).range.end, '// one more'));
+      await save;
+      await sleep(200);
+      assert.strictEqual(saves, 0, 'VS Code no longer drops a save like this, so there is nothing left to test here');
+      const text = `${codeunit(parameters, ['Microsoft.Finance.Currency'])}// one more`;
+      await waitFor('the file to be saved after all', () => onDisk() === text && !doc.isDirty, 5_000, 10);
+      await sleep(1_500);
+      assert.strictEqual(saves, 1);
+    } finally {
+      formatter.dispose();
+      listener.dispose();
+      await setForAl('defaultFormatter', undefined);
     }
   });
 

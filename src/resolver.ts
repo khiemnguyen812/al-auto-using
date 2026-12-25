@@ -36,20 +36,22 @@ async function requestFromServer(method: string, uri: vscode.Uri, params: object
 const toPosition = ({ line, character }: vscode.Position): object => ({ line, character });
 
 /**
- * Lets the AL server load the names of all objects. It does that when it needs them for the first time, and then the first
- * question of a session takes about a second longer. A list of suggestions needs the same names, so ask for one. The
- * position has to be right before the name of an object.
+ * Takes some of the delay out of the first save of a session. The AL server loads the names of all objects when it needs them
+ * for the first time, which takes about a second. A list of suggestions needs the same names, so ask for one. The position has
+ * to be right before the name of an object. The first formatting is slow too, so ask for that and throw the result away.
  *
  * False when the server gave no names. It may still have to load the project.
  */
-export async function preloadNames(uri: vscode.Uri, position: vscode.Position): Promise<boolean> {
+export async function warmUpServer(uri: vscode.Uri, position: vscode.Position): Promise<boolean> {
   try {
     const params = { position: toPosition(position), context: { triggerKind: 1 } };
     const list = (await requestFromServer('textDocument/completion', uri, params)) as { items?: unknown[] } | unknown[] | null;
-    return (Array.isArray(list) ? list : (list?.items ?? [])).length > 0;
+    if ((Array.isArray(list) ? list : (list?.items ?? [])).length === 0) return false;
   } catch {
     return false;
   }
+  await requestFromServer('textDocument/formatting', uri, { options: { tabSize: 4, insertSpaces: true } }).catch(() => undefined);
+  return true;
 }
 
 /**

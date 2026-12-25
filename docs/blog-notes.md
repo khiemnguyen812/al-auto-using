@@ -77,10 +77,13 @@ AL Language extension and five other AL extensions installed. From `Ctrl+S` to a
 
 | | 0.2.0 | 0.3.0 |
 | --- | --- | --- |
-| The error was on screen | OLD_KNOWN | NEW_KNOWN |
-| New names typed, saved at once | OLD_TYPED | NEW_TYPED |
-| Using lines deleted, saved at once | OLD_ATONCE | NEW_ATONCE |
-| Nothing is missing | OLD_CLEAN | NEW_CLEAN |
+| The error was on screen | 1.3 to 3.7 s, the first time 6.1 s | 0.1 s |
+| New names typed, saved at once | 2.3 to 3.4 s | 0.2 to 0.4 s |
+| Using lines deleted, saved at once | 3.0 to 3.2 s | 0.5 to 0.7 s |
+| Nothing is missing | 0.04 to 0.2 s | 0.03 to 0.1 s |
+
+The first save right after AL has loaded the project is slower, because AL is still busy. The usings were in the editor after 0.5
+to 0.9 seconds, and the file was saved after 0.6 to 1.1 seconds in 7 of 10 runs, and after 1.4 to 1.7 seconds in the other 3.
 
 1. **A save makes AL report nothing.** An error appears 1.0 to 1.1 seconds after the last *edit*. Version 0.2.0 waited 1.5
    seconds for a report after the save, and then one more second for silence. That report never came. Most of the 3 seconds
@@ -95,7 +98,28 @@ AL Language extension and five other AL extensions installed. From `Ctrl+S` to a
 4. **The edit can be part of the save.** `onWillSaveTextDocument` with `waitUntil(edits)`: one save instead of two. VS Code
    gives all listeners together 1.5 seconds, and ignores a listener that fails more than three times.
 5. **The first question of a session is slow**: 1.2 to 1.7 seconds. Asking about a name that is fine does not help, asking for
-   a list of suggestions does, because AL needs the same names for it. The extension does that once when you open a file.
+   a list of suggestions does, because AL needs the same names for it. That leaves 0.5 to 1 second. The first formatting is
+   slow too: 0.3 to 0.5 seconds instead of 0.05. So the extension asks for both once per project when you open a file, and
+   tries again as long as AL is still loading the project.
+6. **The server answers one question at a time.** Four names took 650 ms one after the other and 620 ms when asked together.
+   So the extension asks one by one, which leaves room for completion and formatting in between. It never cancels a
+   question: the one time I tried that, the server stopped answering.
+7. **"No fix" in one place does not mean "no fix".** The server offers nothing for a name in inactive code (`#if`), or where a
+   variable has the name of an enum. The same name can be missing a few lines further down. So the extension asks at up to
+   five places. A place where nothing is wrong takes about a millisecond.
+8. **An answer is only good for the lines it was asked for.** `Record "Sales Header` has no fix until the closing quote is
+   there. A variable that is declared later takes the fix away again. The extension keeps an answer while the lines with that
+   name in them stay the same.
+9. **A key press during format on save makes VS Code drop the save.** The formatter gives up when the text changes, and VS Code
+   takes that for a cancelled save: nothing is written, and there is no message. The AL extension turns format on save on for
+   AL files. A normal save is done in 25 to 70 ms, so nobody types that fast, but a save that waits for an extension gives
+   you the time. So when the text changes while the save waits, the extension stops asking and lets the save go on right after
+   a key press, when the pause until the next one is the longest. If the save is dropped all the same, the extension saves the
+   file again once you stop typing.
+10. **Waiting longer can make the save faster.** At first a save waited 0.7 seconds at most. On the first save of a session
+    the answer came after 0.9 seconds, and the file was saved twice, the second time after 1.4 to 1.5 seconds. AL cannot format
+    the file before it has answered, so the short wait had won nothing. With a limit of 1 second the same case is one save after
+    1.1 seconds.
 
 ## What the extension does with this
 
@@ -114,7 +138,7 @@ extension when you want a folder scope, an Explorer menu, a safe answer for dupl
 
 - `AL0185`, `AL0118` and `AL0247` were verified for the forms in the table above. Reports, queries, xmlports and
   enum extensions were not probed.
-- Not measured on a large project. The fixture has about ten files.
+- The commands were only measured on the fixture, which has about ten files. Adding on save was measured on 301 files.
 - The fix titles are read as text (`Add 'using X;'`). A different AL version that changes them would break the lookup; the
   "canary" end-to-end test is there to notice.
 - Timings and the unresolved `al/runCodeAction` promise were seen on AL 18.1 only.
