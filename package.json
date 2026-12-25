@@ -1,0 +1,177 @@
+{
+  "name": "al-auto-using",
+  "displayName": "AL Auto Using",
+  "description": "Add every missing 'using' to your AL files in one go: active file, folder, project or workspace.",
+  "version": "0.2.0",
+  "publisher": "khiemnguyen812",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "AL",
+    "Business Central",
+    "Dynamics 365",
+    "namespace",
+    "using",
+    "quick fix",
+    "code action"
+  ],
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#0B3D6E",
+    "theme": "dark"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:al"
+  ],
+  "extensionDependencies": [
+    "ms-dynamics-smb.al"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "alAutoUsing.addInActiveFile",
+        "title": "Add Missing Usings in Active File",
+        "category": "AL Auto Using"
+      },
+      {
+        "command": "alAutoUsing.addInActiveFolder",
+        "title": "Add Missing Usings in Active Folder",
+        "category": "AL Auto Using"
+      },
+      {
+        "command": "alAutoUsing.addInActiveProject",
+        "title": "Add Missing Usings in Active Project",
+        "category": "AL Auto Using"
+      },
+      {
+        "command": "alAutoUsing.addInWorkspace",
+        "title": "Add Missing Usings in Workspace",
+        "category": "AL Auto Using"
+      },
+      {
+        "command": "alAutoUsing.addInSelection",
+        "title": "Add Missing AL Usings",
+        "category": "AL Auto Using"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "alAutoUsing.addInActiveFile",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alAutoUsing.addInActiveFolder",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alAutoUsing.addInActiveProject",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alAutoUsing.addInWorkspace",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "alAutoUsing.addInSelection",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "alAutoUsing.addInSelection",
+          "when": "explorerResourceIsFolder || resourceExtname == .al",
+          "group": "7_modification@90"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "alAutoUsing.addInActiveFile",
+          "when": "resourceLangId == al",
+          "group": "1_modification@90"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AL Auto Using",
+      "properties": {
+        "alAutoUsing.addOnSave": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "When an AL file is saved, add its missing `using` statements and save it again. A name that exists in several namespaces is never guessed; it is only listed in the output channel."
+        },
+        "alAutoUsing.diagnosticCodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "AL0185",
+            "AL0118",
+            "AL0247"
+          ],
+          "scope": "resource",
+          "markdownDescription": "Compiler error codes that can mean a missing `using`. For each such error the extension asks the AL language server for its `Add 'using ...;'` quick fix; an error without that fix is left alone.\n\n- `AL0185`: `Table 'Customer' is missing` (variable types, `SourceTable`, `TableRelation`, permissions, `implements`)\n- `AL0118`: `The name 'Customer' does not exist in the current context` (`Database::Customer`, `Codeunit::\"Sales-Post\"`, event subscribers)\n- `AL0247`: `The target Table 'Customer' for the extension object is not found` (`extends Customer`)"
+        },
+        "alAutoUsing.ambiguousInBatch": {
+          "type": "string",
+          "scope": "resource",
+          "enum": [
+            "skip",
+            "ask"
+          ],
+          "enumDescriptions": [
+            "Do not touch a name that exists in several namespaces; list it in the output channel.",
+            "Ask which namespace to use, once per name."
+          ],
+          "default": "skip",
+          "markdownDescription": "What to do when a missing name exists in more than one namespace while running on a folder, project or workspace. A single file always asks; saving never asks."
+        },
+        "alAutoUsing.maxPasses": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 3,
+          "scope": "resource",
+          "markdownDescription": "How many times to repeat the run. Fixing one missing `using` can reveal the next one, so the extension waits for the compiler and tries again until nothing changes."
+        },
+        "alAutoUsing.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "Extra glob patterns of files to skip when running on a folder, project or workspace. `.alpackages`, `.altestrunner` and `.snapshots` are always skipped."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "build:e2e": "node esbuild.mjs --e2e",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p . --noEmit",
+    "test:unit": "vitest run",
+    "test:e2e": "npm run build && npm run build:e2e && node out/e2e/runTest.js",
+    "package": "npm run typecheck && npm run test:unit && node esbuild.mjs --production && vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.20.5",
+    "@types/vscode": "^1.100.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.0",
+    "esbuild": "^0.28.2",
+    "mocha": "^12.0.3",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

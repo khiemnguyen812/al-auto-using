@@ -1,0 +1,32 @@
+{
+  "id": "5d0a3b52-6a45-4f3a-9b43-6f1e5c2a7d10",
+  "name": "e2e-fixture",
+  "publisher": "E2E",
+  "version": "1.0.0.0",
+  "brief": "",
+  "description": "Project used by the AL Auto Using end-to-end tests",
+  "privacyStatement": "",
+  "EULA": "",
+  "help": "",
+  "url": "",
+  "logo": "",
+  "dependencies": [
+    {
+      "id": "437dbf0e-84ff-417a-965d-ed2bb9650972",
+      "name": "Base Application",
+      "publisher": "Microsoft",
+      "version": "29.0.0.0"
+    }
+  ],
+  "screenshots": [],
+  "platform": "29.0.0.0",
+  "application": "29.0.0.0",
+  "idRanges": [
+    {
+      "from": 50100,
+      "to": 50199
+    }
+  ],
+  "runtime": "18.0",
+  "features": ["NoImplicitWith"]
+}

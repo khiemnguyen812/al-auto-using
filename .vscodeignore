@@ -1,0 +1,15 @@
+.vscode/**
+.vscode-test/**
+.e2e-tmp/**
+src/**
+test/**
+out/**
+docs/**
+node_modules/**
+esbuild.mjs
+tsconfig.json
+vitest.config.mts
+**/*.map
+**/*.ts
+.gitignore
+Note.md
