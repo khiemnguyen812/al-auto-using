@@ -28,6 +28,8 @@ export interface HeaderUsing {
 export interface Header {
   eol: string;
   lines: string[];
+  /** The namespace of the file, or an empty string. */
+  namespace: string;
   /** 0-based line of `namespace X;`, or -1. */
   namespaceLine: number;
   usings: HeaderUsing[];
@@ -55,6 +57,7 @@ export function parseHeader(text: string): Header {
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = text.split(LINE_BREAK);
   const usings: HeaderUsing[] = [];
+  let namespace = '';
   let namespaceLine = -1;
   let ifDepth = 0;
   let inBlockComment = false;
@@ -82,8 +85,9 @@ export function parseHeader(text: string): Header {
     }
     if (line.startsWith('#')) continue; // #region, #endregion, #else, #pragma ...
 
-    if (NAMESPACE_RE.test(raw)) {
-      if (namespaceLine === -1) namespaceLine = i;
+    const declared = NAMESPACE_RE.exec(raw);
+    if (declared?.[1]) {
+      if (namespaceLine === -1) [namespace, namespaceLine] = [declared[1], i];
       continue;
     }
     const using = USING_RE.exec(raw);
@@ -93,7 +97,7 @@ export function parseHeader(text: string): Header {
     }
     break; // first line of the object (or its doc comment): the header is over
   }
-  return { eol, lines, namespaceLine, usings };
+  return { eol, lines, namespace, namespaceLine, usings };
 }
 
 /**
@@ -104,7 +108,7 @@ export function parseHeader(text: string): Header {
  */
 export function planInsertions(text: string, namespaces: readonly string[]): UsingPlan {
   const header = parseHeader(text);
-  const existing = new Set(header.usings.map((u) => nameKey(u.name)));
+  const existing = new Set([header.namespace, ...header.usings.map((u) => u.name)].map(nameKey));
 
   const wanted: string[] = [];
   const alreadyPresent: string[] = [];

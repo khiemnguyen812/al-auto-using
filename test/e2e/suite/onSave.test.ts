@@ -5,8 +5,9 @@
 import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
-import { findReferences } from '../../../src/references';
-import { askServer } from '../../../src/resolver';
+import { findReferences, typeOf, type Reference } from '../../../src/references';
+import { askServer, askServerForMany } from '../../../src/resolver';
+import { nameKey } from '../../../src/usings';
 import { problems, sleep, uriOf, waitFor } from './helpers';
 
 const FILE = uriOf('src/Codeunits/Clean.codeunit.al');
@@ -121,7 +122,7 @@ async function withClient(handler: (ask: () => Promise<unknown>) => Promise<unkn
   const real = client.sendRequest.bind(client);
   let questions = 0;
   client.sendRequest = (method, ...params) => {
-    if (method !== 'textDocument/codeAction') return real(method, ...params);
+    if (method !== 'textDocument/codeAction' && method !== 'textDocument/completion') return real(method, ...params);
     questions++;
     return handler(() => real(method, ...params));
   };
@@ -187,6 +188,34 @@ describe('adding usings on save with the real AL language server', function () {
     assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
   });
 
+  it('many missing usings: AL is asked once for all tables, not table by table', async function () {
+    const tables = ['Customer', 'Vendor', 'Item', '"Sales Header"', '"Purchase Header"', '"G/L Entry"', 'Resource', 'Contact'];
+    const parameters = tables.map((name, i) => `var R${i}: Record ${name}`).join('; ');
+    const usings = [
+      'Microsoft.CRM.Contact',
+      'Microsoft.Finance.GeneralLedger.Ledger',
+      'Microsoft.Inventory.Item',
+      'Microsoft.Projects.Resources.Resource',
+      'Microsoft.Purchases.Document',
+      'Microsoft.Purchases.Vendor',
+      CUSTOMER,
+      'Microsoft.Sales.Document',
+    ];
+    const doc = await startWith(codeunit(''));
+    // One by one this takes at least 8 times 200 ms.
+    await withClient(
+      slowAnswers(200),
+      async () => {
+        await type(doc, codeunit(parameters));
+        const saved = await pressCtrlS(doc, usings);
+        report('8 usings, saved right after a paste', saved);
+        assert.strictEqual(onDisk(), codeunit(parameters, usings));
+        assert.strictEqual(saved.saves, 1);
+        assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
+      },
+    );
+  });
+
   it('a using that was deleted comes back', async function () {
     const parameters = 'var Cust: Record Customer; Symbology: Enum "Barcode Symbology"';
     const doc = await startWith(codeunit(parameters, [CUSTOMER, TEXT]));
@@ -195,6 +224,33 @@ describe('adding usings on save with the real AL language server', function () {
     report('a deleted using', saved);
     assert.strictEqual(onDisk(), codeunit(parameters, [CUSTOMER, TEXT]));
     assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
+  });
+
+  it('all usings that were deleted come back in one save', async function () {
+    const parameters = 'var Cust: Record Customer; var Vend: Record Vendor; var Line: Record "Sales Line"; Symbology: Enum "Barcode Symbology"; var Card: Page "Customer Card"';
+    const usings = ['Microsoft.Purchases.Vendor', CUSTOMER, 'Microsoft.Sales.Document', TEXT];
+    const doc = await startWith(codeunit(parameters, usings));
+    const editor = await vscode.window.showTextDocument(doc);
+    await editor.edit((edit) => edit.delete(new vscode.Range(2, 0, 3 + usings.length, 0)));
+    assert.strictEqual(doc.getText(), codeunit(parameters));
+    const saved = await pressCtrlS(doc, usings);
+    report('all usings deleted', saved);
+    assert.strictEqual(onDisk(), codeunit(parameters, usings));
+    assert.strictEqual(saved.saves, 1);
+    assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
+  });
+
+  it('a missing using that AL only sees when another one has been added', async function () {
+    // AL looks at the table after `else` when it knows the one before it. The line break is how AL formats it.
+    const relation = `TableRelation = if ("No." = const('')) Vendor else\n            Customer;`;
+    const table = `table 50106 "Fx Clean"\n{\n    fields\n    {\n        field(1; "No."; Code[20])\n        {\n            ${relation}\n        }\n    }\n}\n`;
+    const text = (usings: string[]): string => codeunit('', usings).replace(/codeunit [\s\S]*/, table);
+    const usings = ['Microsoft.Purchases.Vendor', CUSTOMER];
+    const doc = await startWith(codeunit(''));
+    await type(doc, text([]));
+    const saved = await pressCtrlS(doc, usings);
+    report('two usings, the second one follows the first', saved);
+    assert.strictEqual(onDisk(), text(usings));
   });
 
   it('Ctrl+S on a file without unsaved changes', async function () {
@@ -345,17 +401,53 @@ describe('adding usings on save with the real AL language server', function () {
       ['namespace Fixture.Codeunits;\n\npageextension 50106 "Fx Clean" extends "Customer Card"\n{\n}\n']: [CUSTOMER],
       ['namespace Fixture.Codeunits;\n\npage 50106 "Fx Clean"\n{\n    SourceTable = Customer;\n}\n']: [CUSTOMER],
       ['namespace Fixture.Codeunits;\n\npermissionset 50106 "Fx Clean"\n{\n    Permissions = tabledata Customer = R,\n                  codeunit "Sales-Post" = X;\n}\n']: [CUSTOMER, 'Microsoft.Sales.Posting'],
+      ['namespace Fixture.Codeunits;\n\npage 50106 "Fx Clean"\n{\n    CardPageId = "Customer Card";\n\n    layout\n    {\n        area(Content)\n        {\n            part(Lines; "Sales Order Subform") { }\n        }\n    }\n}\n']: [CUSTOMER, 'Microsoft.Sales.Document'],
+      ['namespace Fixture.Codeunits;\n\nreport 50106 "Fx Clean"\n{\n    dataset\n    {\n        dataitem(Cust; Customer) { }\n    }\n}\n']: [CUSTOMER],
+      ['namespace Fixture.Codeunits;\n\ntable 50106 "Fx Clean"\n{\n    fields\n    {\n        field(1; "No."; Code[20]) { TableRelation = Customer where("No." = field("No.")); }\n        field(2; Lines; Integer) { FieldClass = FlowField; CalcFormula = count("Sales Line"); }\n    }\n}\n']: [CUSTOMER, 'Microsoft.Sales.Document'],
     };
     const wrong: string[] = [];
     for (const [text, expected] of Object.entries(forms)) {
       await type(doc, text);
       const answers = await Promise.all(
-        findReferences(text).map(({ line, start, end }) => askServer(doc.uri, new vscode.Range(line, start, line, end))),
+        findReferences(text).map(async (reference) => {
+          const { line, start, nameStart, end, name, suggested } = reference;
+          const answer = await askServer(doc.uri, new vscode.Range(line, start, line, end));
+          if (suggested) {
+            // The list of all objects has to say the same.
+            const key = nameKey(name);
+            const listed = (await askServerForMany(doc.uri, new vscode.Position(line, nameStart), typeOf(reference), new Set([key]))).get(key);
+            if (listed?.join() !== answer.join()) wrong.push(`${name}: ${answer.join(', ')}, but the list has ${listed?.join(', ')} in:\n${text}`);
+          }
+          return answer;
+        }),
       );
       const found = [...new Set(answers.flat())].sort();
       if (found.join() !== [...expected].sort().join()) wrong.push(`found ${found.join(', ') || 'nothing'} in:\n${text}`);
     }
     assert.deepStrictEqual(wrong, []);
+  });
+
+  it('canary: the list of all objects knows what is ambiguous and what needs no using', async function () {
+    const text = codeunit('var Amount: Record "Customer Amount"; var Itm: Record Item', ['Microsoft.Inventory.Item']);
+    const doc = await startWith(codeunit(''));
+    await type(doc, text);
+    const [{ line, nameStart }] = findReferences(text) as [Reference];
+    const names = new Set(['customer amount', 'customer', 'item', 'fx case', 'no such table']);
+    const found = await askServerForMany(doc.uri, new vscode.Position(line, nameStart), 'table', names);
+    assert.strictEqual(found.get('customer amount')?.length, 2);
+    assert.deepStrictEqual(found.get('customer'), [CUSTOMER]);
+    assert.deepStrictEqual(found.get('item'), []);
+    assert.deepStrictEqual(found.get('fx case'), ['Fixture.Tables']);
+    assert.ok(!found.has('no such table'));
+  });
+
+  it('canary: an answer is about the text as it was when we asked', async function () {
+    const text = codeunit('var Cust: Record Customer');
+    const doc = await startWith(text);
+    const [{ line, start, end }] = findReferences(text) as [Reference];
+    const answer = askServer(doc.uri, new vscode.Range(line, start, line, end));
+    await type(doc, codeunit(''));
+    assert.deepStrictEqual(await answer, [CUSTOMER]);
   });
 
   it('AL needs long to answer: the file is saved first and the using follows', async function () {

@@ -53,6 +53,11 @@ describe('planInsertions - file without usings', () => {
 });
 
 describe('planInsertions - file with usings', () => {
+  it('leaves out what the file has already, and its own namespace', () => {
+    const src = 'namespace My.App;\n\nusing A.B;\n\ntable 1 X\n{\n}\n';
+    expect(fix(src, ['my.app', 'a.b'])).toEqual({ text: src, added: [], present: ['my.app', 'a.b'] });
+  });
+
   const sorted = 'namespace A;\n\nusing A.Enums;\nusing System.Text;\n\ntable 1 X\n{\n}\n';
 
   it('inserts into a sorted list at the sorted position', () => {
@@ -68,8 +73,8 @@ describe('planInsertions - file with usings', () => {
   });
 
   it('inserts before the first using when the new one sorts first', () => {
-    expect(fix(sorted, ['A']).text).toBe(
-      'namespace A;\n\nusing A;\nusing A.Enums;\nusing System.Text;\n\ntable 1 X\n{\n}\n',
+    expect(fix(sorted, ['A.Code']).text).toBe(
+      'namespace A;\n\nusing A.Code;\nusing A.Enums;\nusing System.Text;\n\ntable 1 X\n{\n}\n',
     );
   });
 

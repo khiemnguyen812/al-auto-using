@@ -78,12 +78,14 @@ AL Language extension and five other AL extensions installed. From `Ctrl+S` to a
 | | 0.2.0 | 0.3.0 |
 | --- | --- | --- |
 | The error was on screen | 1.3 to 3.7 s, the first time 6.1 s | 0.1 s |
-| New names typed, saved at once | 2.3 to 3.4 s | 0.2 to 0.4 s |
-| Using lines deleted, saved at once | 3.0 to 3.2 s | 0.5 to 0.7 s |
-| Nothing is missing | 0.04 to 0.2 s | 0.03 to 0.1 s |
+| New names typed, saved at once | 2.3 to 3.4 s | 0.1 to 0.4 s |
+| Using lines deleted, saved at once | 3.0 to 3.2 s | 0.2 to 0.3 s |
+| Nothing is missing | 0.04 to 0.2 s | 0.02 to 0.1 s |
 
-The first save right after AL has loaded the project is slower, because AL is still busy. The usings were in the editor after 0.5
-to 0.9 seconds, and the file was saved after 0.6 to 1.1 seconds in 7 of 10 runs, and after 1.4 to 1.7 seconds in the other 3.
+The first save right after AL has loaded the project is slower, because AL is still busy. With one new name the using was in
+the editor after 0.5 to 0.9 seconds, and the file was saved after 0.6 to 1.1 seconds in 7 of 10 runs, and after 1.4 to 1.7
+seconds in the other 3. The worst case I could think of is to open VS Code, delete all 6 to 9 usings of a file and save at
+once. That took 1.0 to 1.5 seconds in most runs, and up to 2.8 seconds.
 
 1. **A save makes AL report nothing.** An error appears 1.0 to 1.1 seconds after the last *edit*. Version 0.2.0 waited 1.5
    seconds for a report after the save, and then one more second for silence. That report never came. Most of the 3 seconds
@@ -109,7 +111,8 @@ to 0.9 seconds, and the file was saved after 0.6 to 1.1 seconds in 7 of 10 runs,
    five places. A place where nothing is wrong takes about a millisecond.
 8. **An answer is only good for the lines it was asked for.** `Record "Sales Header` has no fix until the closing quote is
    there. A variable that is declared later takes the fix away again. The extension keeps an answer while the lines with that
-   name in them stay the same.
+   name in them stay the same. An edit while the server is busy does no harm: it answers for the text as it was when the
+   question was sent.
 9. **A key press during format on save makes VS Code drop the save.** The formatter gives up when the text changes, and VS Code
    takes that for a cancelled save: nothing is written, and there is no message. The AL extension turns format on save on for
    AL files. A normal save is done in 25 to 70 ms, so nobody types that fast, but a save that waits for an extension gives
@@ -120,6 +123,14 @@ to 0.9 seconds, and the file was saved after 0.6 to 1.1 seconds in 7 of 10 runs,
     the answer came after 0.9 seconds, and the file was saved twice, the second time after 1.4 to 1.5 seconds. AL cannot format
     the file before it has answered, so the short wait had won nothing. With a limit of 1 second the same case is one save after
     1.1 seconds.
+11. **One list can replace many questions.** A name that is fine takes the server a millisecond, a missing one 0.1 seconds, and
+    0.3 to 1 second when the server has just started. But the list of suggestions after `Record ` has every table, each with
+    the `using` that this file needs for it: 1888 tables in 0.15 to 0.4 seconds. For 650 objects of all types the list and the
+    single questions gave the same answer. So when a name is missing and more of the same type are waiting, the extension asks
+    for the list once.
+12. **Usings that are deleted are often not needed any more.** At first the extension asked for the lists right after every
+    deletion. When nothing in the file needed those usings, that held up the save for 0.5 to 1.7 seconds for nothing. Now it
+    looks for one missing name first.
 
 ## What the extension does with this
 

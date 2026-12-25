@@ -3,6 +3,8 @@
  * No `vscode` import, so they can be unit tested.
  */
 
+import { nameKey } from './usings';
+
 /**
  * Compiler errors for which the AL server can offer `Add 'using X;'` (measured with AL 18.1, see docs/blog-notes.md):
  * - AL0185 `Table 'Customer' is missing`: variable types, SourceTable, TableRelation, permissions, implements ...
@@ -58,6 +60,15 @@ export function referenceContext(before: string, after: string): string {
   const qualifier = /([A-Za-z]+)\s*::\s*$/.exec(before)?.[1];
   if (qualifier) return `${qualifier.toLowerCase()}::`;
   return /^\s*::/.test(after) ? '::' : '';
+}
+
+/**
+ * True when the message is about this name: `Table 'Sales Header' is missing` mentions `"Sales Header"`, but not `Head`.
+ * The words around the name depend on the language of VS Code.
+ */
+export function mentions(message: string, name: string): boolean {
+  const escaped = nameKey(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return escaped !== '' && new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'u').test(nameKey(message));
 }
 
 const USING_TITLE_RE = /^\s*Add\s+'?using\s+(.+?)\s*;\s*'?\s*$/i;

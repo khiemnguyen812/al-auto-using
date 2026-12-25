@@ -1,11 +1,13 @@
 import * as vscode from 'vscode';
 import { FIX_ALL_TITLE, namespaceFromActionTitle, normalizeCode, unique } from './alDiagnostics';
+import { nameKey, parseHeader } from './usings';
 import { delay } from './vscodeUtil';
+
+const sorted = (namespaces: readonly string[]): string[] => unique(namespaces).sort((a, b) => a.localeCompare(b));
 
 /** The namespaces of the `Add 'using X;'` fixes among a list of code actions. */
 function namespacesIn(actions: readonly { title: string }[]): string[] {
-  const namespaces = actions.map((a) => namespaceFromActionTitle(a.title)).filter((n): n is string => !!n);
-  return unique(namespaces).sort((a, b) => a.localeCompare(b));
+  return sorted(actions.map((a) => namespaceFromActionTitle(a.title)).filter((n): n is string => !!n));
 }
 
 /** Asks VS Code for the using fixes at this place. Undefined when no extension offered anything at all. */
@@ -35,6 +37,19 @@ async function requestFromServer(method: string, uri: vscode.Uri, params: object
 
 const toPosition = ({ line, character }: vscode.Position): object => ({ line, character });
 
+/** The part of a suggestion for the code at the cursor that we use. */
+interface Suggestion {
+  label: string | { label: string };
+  detail?: string;
+  additionalTextEdits?: { newText: string }[];
+}
+
+async function suggestionsAt(uri: vscode.Uri, position: vscode.Position): Promise<Suggestion[]> {
+  const params = { position: toPosition(position), context: { triggerKind: 1 } };
+  const list = (await requestFromServer('textDocument/completion', uri, params)) as { items?: Suggestion[] } | Suggestion[] | null;
+  return Array.isArray(list) ? list : (list?.items ?? []);
+}
+
 /**
  * Takes some of the delay out of the first save of a session. The AL server loads the names of all objects when it needs them
  * for the first time, which takes about a second. A list of suggestions needs the same names, so ask for one. The position has
@@ -44,9 +59,7 @@ const toPosition = ({ line, character }: vscode.Position): object => ({ line, ch
  */
 export async function warmUpServer(uri: vscode.Uri, position: vscode.Position): Promise<boolean> {
   try {
-    const params = { position: toPosition(position), context: { triggerKind: 1 } };
-    const list = (await requestFromServer('textDocument/completion', uri, params)) as { items?: unknown[] } | unknown[] | null;
-    if ((Array.isArray(list) ? list : (list?.items ?? [])).length === 0) return false;
+    if ((await suggestionsAt(uri, position)).length === 0) return false;
   } catch {
     return false;
   }
@@ -72,6 +85,36 @@ export async function askServer(uri: vscode.Uri, range: vscode.Range): Promise<s
   } catch {
     return (await askVsCode(uri, range)) ?? [];
   }
+}
+
+/**
+ * Asks the AL server about many objects of the same type at once, by `nameKey`. After a word such as `Record` it suggests every
+ * table with the using that the file needs for it. For 2000 tables that takes it 0.2 to 0.3 seconds, as long as two or three
+ * questions with `askServer`, and the answers are the same.
+ *
+ * The position has to be right before the name of an object. A name that is not in the result was not suggested.
+ */
+export async function askServerForMany(
+  uri: vscode.Uri,
+  position: vscode.Position,
+  type: string,
+  names: ReadonlySet<string>,
+): Promise<Map<string, string[]>> {
+  const found = new Map<string, string[]>();
+  const unclear = new Set<string>();
+  for (const { label, detail, additionalTextEdits: edits = [] } of await suggestionsAt(uri, position)) {
+    const name = typeof label === 'string' ? label : label.label;
+    const key = nameKey(name);
+    if (!names.has(key)) continue;
+    const usings = edits.flatMap(({ newText }) => parseHeader(newText).usings.map((u) => u.name));
+    // The details say `Table Customer`. Anything else is not the object we look for, or not only that.
+    if (detail?.toLowerCase() !== `${type} ${name}`.toLowerCase() || usings.length !== edits.length) unclear.add(key);
+    // Without a using the file has the object already.
+    const others = found.get(key) ?? usings;
+    found.set(key, usings.length > 0 && others.length > 0 ? sorted([...others, ...usings]) : []);
+  }
+  for (const key of unclear) found.delete(key);
+  return found;
 }
 
 const ATTEMPTS = 4;

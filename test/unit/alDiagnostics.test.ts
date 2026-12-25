@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isSelfDescribing,
   matchesCode,
+  mentions,
   namespaceFromActionTitle,
   normalizeCode,
   referenceContext,
@@ -37,6 +38,25 @@ describe('referenceContext', () => {
     expect(referenceContext('        ', '.FindFirst();')).toBe('');
     expect(referenceContext('        Message(', '.Name);')).toBe('');
     expect(referenceContext('', '')).toBe('');
+  });
+});
+
+describe('mentions', () => {
+  it('finds the name with and without its quotes', () => {
+    expect(mentions("Table 'Sales Header' is missing", '"Sales Header"')).toBe(true);
+    expect(mentions("Table 'Customer' is missing", 'customer')).toBe(true);
+    expect(mentions("The name '\"Sales-Post\"' does not exist in the current context.", '"Sales-Post"')).toBe(true);
+    expect(mentions("The target Table 'Customer' for the extension object is not found", 'Customer')).toBe(true);
+    expect(mentions("Table 'G/L Entry (Old)' is missing", '"G/L Entry (Old)"')).toBe(true);
+    expect(mentions('Die Tabelle „No. Series“ fehlt', '"No. Series"')).toBe(true);
+  });
+
+  it('is false for a part of a word, and for nothing', () => {
+    expect(mentions("Table 'Sales Header' is missing", 'Head')).toBe(false);
+    expect(mentions("Table 'Customer' is missing", 'l')).toBe(false);
+    expect(mentions("Table 'Customers' is missing", 'Customer')).toBe(false);
+    expect(mentions("Table 'NoxSeries' is missing", '"No. Series"')).toBe(false);
+    expect(mentions("Table 'Customer' is missing", '')).toBe(false);
   });
 });
 

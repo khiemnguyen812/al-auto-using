@@ -18,7 +18,14 @@ export interface Reference {
   code: string;
   line: number;
   start: number;
+  /** Where the name itself starts. That is after `start` when the type stands in front of it: `Record Customer`. */
+  nameStart: number;
   end: number;
+  /**
+   * What AL suggests here: all objects of the type, or some of them, such as only the pages that fit in `part(Lines; …)`. Not
+   * set where it suggests something else, because in `Color::Red` it does not know that we mean an enum.
+   */
+  suggested?: 'all' | 'some';
 }
 
 /** The type of object that a word announces. The keys only have to tell apart what can have the same name. */
@@ -59,6 +66,8 @@ const ENUM_METHODS = new Set(['frominteger', 'names', 'ordinals']);
 const VALUE_ENDS = new Set([';', '{', '}']);
 /** Words that can stand where a name is expected in the value of a property. `field` is not one of them: there is a table `Field`. */
 const VALUE_WORDS = new Set('if else where sum lookup count exist average min max'.split(' '));
+
+type AddOptions = Partial<Pick<Reference, 'code' | 'suggested'>> & { from?: number };
 
 type Kind = 'word' | 'quoted' | 'other';
 
@@ -108,12 +117,12 @@ export function findReferences(text: string): Reference[] {
     return kind === 'word' || kind === 'quoted';
   };
   /** Adds the name at `index`. The range starts at `from` when that word is on the same line. */
-  const add = (type: string, index: number, code = 'AL0185', from = index): void => {
+  const add = (type: string, index: number, { code = 'AL0185', from = index, suggested }: AddOptions = {}): void => {
     const name = tokens[index] as Token;
     const first = tokens[from] as Token;
     const start = first.line === name.line ? first.start : name.start;
     const written = name.text.toLowerCase().replace(/^"|"$/g, '');
-    found.push({ key: `${type}|${nameKey(name.text)}`, name: written, code, line: name.line, start, end: name.end });
+    found.push({ key: `${type}|${nameKey(name.text)}`, name: written, code, line: name.line, start, nameStart: name.start, end: name.end, suggested });
   };
 
   /** Where the value of the last property ends. A property inside the value of another one is not looked at again. */
@@ -127,18 +136,18 @@ export function findReferences(text: string): Reference[] {
       // `Rec.Status::Open` is a field and `X::Codeunit::Y` was handled at `X`.
       if (at(i - 1) === '.' || at(i - 1) === '::') continue;
       const type = SCOPE_WORDS.get(word);
-      if (!type) add('enum', i, 'AL0118');
-      else if (isName(i + 2) && (at(i + 3) !== '.' || ENUM_METHODS.has(at(i + 4) ?? ''))) add(type, i + 2, 'AL0118');
+      if (!type) add('enum', i, { code: 'AL0118' });
+      else if (isName(i + 2) && (at(i + 3) !== '.' || ENUM_METHODS.has(at(i + 4) ?? ''))) add(type, i + 2, { code: 'AL0118', suggested: 'all' });
     } else if (TYPE_WORDS.has(word) && isName(i + 1)) {
       // `Record Microsoft.Sales.Customer.Customer` names the namespace itself.
-      if (at(i - 1) !== '.' && at(i - 1) !== '::' && at(i + 2) !== '.') add(TYPE_WORDS.get(word) as string, i + 1, 'AL0185', i);
+      if (at(i - 1) !== '.' && at(i - 1) !== '::' && at(i + 2) !== '.') add(TYPE_WORDS.get(word) as string, i + 1, { from: i, suggested: 'all' });
     } else if (LIST_WORDS.has(word) && isName(i + 1)) {
       for (let n = i + 1; isName(n); n += 2) {
-        add(LIST_WORDS.get(word) as string, n, word === 'implements' ? 'AL0185' : 'AL0247');
+        add(LIST_WORDS.get(word) as string, n, word === 'implements' ? { suggested: 'all' } : { code: 'AL0247' });
         if (at(n + 1) !== ',') break;
       }
     } else if (PART_WORDS.has(word) && at(i + 1) === '(' && at(i + 3) === ';' && isName(i + 4)) {
-      add(PART_WORDS.get(word) as string, i + 4);
+      add(PART_WORDS.get(word) as string, i + 4, { suggested: word === 'part' ? 'some' : 'all' });
     } else if (i >= valueEnd && NAME_PROPERTIES.has(word) && at(i + 1) === '=') {
       let depth = 0;
       // While the `;` is not typed yet, the value ends at the next brace.
@@ -149,24 +158,43 @@ export function findReferences(text: string): Reference[] {
         else if (at(n) === ')') depth--;
         // The name stands first, after a comma, after `else` or `if (...)`, or first in `sum(...)`, never in a condition.
         const opens = depth === 0 ? before === '=' || before === ',' || before === 'else' || before === ')' : depth === 1 && before === '(' && word === 'calcformula';
-        if (opens && isName(n) && !VALUE_WORDS.has(at(n) as string)) add(NAME_PROPERTIES.get(word) as string, n);
+        if (opens && isName(n) && !VALUE_WORDS.has(at(n) as string)) add(NAME_PROPERTIES.get(word) as string, n, { suggested: 'all' });
       }
     }
   }
   return found;
 }
 
+/** The type of object that a key is about. */
+export function typeOf({ key }: { key: string }): string {
+  return key.slice(0, key.indexOf('|'));
+}
+
 /**
- * True when the namespace of the file was changed or a using was taken away. Then any name in the file can be missing, also
- * one that was fine before.
+ * For each type of object the best place to ask AL for all of them. That is behind the type, as in `Record Customer`. In the
+ * body of a procedure AL needs twice the time.
  */
-export function losesImport(before: string, now: string): boolean {
+export function suggestionPlaces(text: string): Map<string, Reference> {
+  const rank = ({ suggested, start, nameStart }: Reference): number => (suggested === 'some' ? 1 : nameStart > start ? 3 : 2);
+  const places = new Map<string, Reference>();
+  for (const reference of findReferences(text)) {
+    const best = places.get(typeOf(reference));
+    if (reference.suggested && (!best || rank(reference) > rank(best))) places.set(typeOf(reference), reference);
+  }
+  return places;
+}
+
+/**
+ * The usings that were taken away, and the old namespace of the file when that was changed. Then any name in the file can be
+ * missing, also one that was fine before.
+ */
+export function lostImports(before: string, now: string): string[] {
   const importsOf = (text: string): string[] => {
-    const { lines, namespaceLine, usings } = parseHeader(text);
-    return [lines[namespaceLine]?.trim() ?? '', ...usings.map((u) => nameKey(u.name))];
+    const { namespace, usings } = parseHeader(text);
+    return [namespace, ...usings.map((u) => u.name)].map(nameKey);
   };
   const imports = new Set(importsOf(now));
-  return importsOf(before).some((name) => !imports.has(name));
+  return importsOf(before).filter((name) => !imports.has(name));
 }
 
 /**
@@ -175,7 +203,7 @@ export function losesImport(before: string, now: string): boolean {
  */
 export function uncheckedReferences(before: string, now: string, open: { has(key: string): boolean }): Map<string, Reference[]> {
   const linesOf = (text: string): string[] => text.split(/\r\n|\n|\r/);
-  const checked = new Set(losesImport(before, now) ? [] : linesOf(before));
+  const checked = new Set(lostImports(before, now).length > 0 ? [] : linesOf(before));
   const lines = linesOf(now);
   const unchecked = new Map<string, Reference[]>();
   for (const reference of findReferences(now)) {

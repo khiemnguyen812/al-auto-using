@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findReferences, uncheckedReferences } from '../../src/references';
+import { findReferences, lostImports, suggestionPlaces, uncheckedReferences } from '../../src/references';
 
 const keys = (text: string): string[] => findReferences(text).map((r) => r.key);
 
@@ -92,8 +92,8 @@ describe('findReferences', () => {
 
   it('gives the position of the word and the name, also below a block comment and with CRLF', () => {
     expect(findReferences('/* a\r\n b */ x: Record Customer;\r\n  y: Page\r\n    "Customer Card";')).toEqual([
-      { key: 'table|customer', name: 'customer', code: 'AL0185', line: 1, start: 9, end: 24 },
-      { key: 'page|customer card', name: 'customer card', code: 'AL0185', line: 3, start: 4, end: 19 },
+      { key: 'table|customer', name: 'customer', code: 'AL0185', line: 1, start: 9, nameStart: 16, end: 24, suggested: 'all' },
+      { key: 'page|customer card', name: 'customer card', code: 'AL0185', line: 3, start: 4, nameStart: 4, end: 19, suggested: 'all' },
     ]);
   });
 
@@ -127,6 +127,45 @@ describe('findReferences', () => {
       findReferences(piece.repeat(50_000));
       expect(performance.now() - startedAt, piece).toBeLessThan(1_000);
     }
+  });
+});
+
+describe('suggestionPlaces', () => {
+  const placesOf = (text: string): Record<string, string> => {
+    const lines = text.split('\n');
+    return Object.fromEntries([...suggestionPlaces(text)].map(([type, r]) => [type, lines[r.line]?.slice(0, r.nameStart).trim() ?? '']));
+  };
+
+  it('finds one place for each type of object, best behind the type', () => {
+    expect(placesOf('SourceTable = Customer;\nId := Database::Item;\nx: Record Vendor;\ny: Record Item;\nPage.Run(Page::"Customer Card");')).toEqual({
+      table: 'x: Record',
+      page: 'Page.Run(Page::',
+    });
+    expect(placesOf('SourceTable = Customer;\nId := Database::Item;')).toEqual({ table: 'SourceTable =' });
+    // Only some of the pages fit in a part.
+    expect(placesOf('part(A; "Sales Lines")\npart(B; "Purchase Lines")')).toEqual({ page: 'part(A;' });
+    expect(placesOf('part(A; "Sales Lines")\nPage.Run(Page::"Customer Card");')).toEqual({ page: 'Page.Run(Page::' });
+  });
+
+  it('leaves out places where AL suggests something else', () => {
+    expect(placesOf('Txt := Format("Barcode Symbology"::Code39);\ntableextension 1 X extends Item')).toEqual({});
+  });
+});
+
+describe('lostImports', () => {
+  const file = (namespace: string, ...usings: string[]): string =>
+    `namespace ${namespace};\n\n${usings.map((u) => `using ${u};\n`).join('')}\ncodeunit 50100 "Fx"\n{\n}\n`;
+
+  it('names the usings that are gone', () => {
+    expect(lostImports(file('Fx', 'A.B', 'C.D', 'E.F'), file('Fx', 'C.D'))).toEqual(['a.b', 'e.f']);
+    expect(lostImports(file('Fx', 'A.B'), file('Fx', 'A.B', 'C.D'))).toEqual([]);
+    expect(lostImports(file('Fx', 'A.B', '"My Co".D'), file('Fx', '"my co".d', 'a.b'))).toEqual([]);
+  });
+
+  it('names the namespace that the file was in', () => {
+    expect(lostImports(file('Fx.Sales', 'A.B'), file('Fx.Purchase', 'A.B'))).toEqual(['fx.sales']);
+    // Its objects are still there when a using brings them back.
+    expect(lostImports(file('Fx.Sales'), file('Fx.Purchase', 'Fx.Sales'))).toEqual([]);
   });
 });
 

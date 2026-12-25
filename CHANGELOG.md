@@ -3,7 +3,7 @@
 ## 0.3.0
 
 - On save is much faster. On a copy of a real project (301 AL files, 6 AL extensions installed) the usings were in the saved
-  file 0.1 to 0.7 seconds after `Ctrl+S`. Version 0.2.0 mostly needed 2.3 to 3.7 seconds there, a large part of it waiting for
+  file 0.1 to 0.4 seconds after `Ctrl+S`. Version 0.2.0 mostly needed 2.3 to 3.7 seconds there, a large part of it waiting for
   errors that AL does not report after a save. The first save right after AL has loaded the project can still take over a second.
 - On save writes the usings in the same save, instead of saving the file a second time.
 - A name that you type right before `Ctrl+S` gets its using too. The extension no longer waits until AL reports the error.
@@ -12,6 +12,8 @@
 - With `files.autoSave` set to `afterDelay`, usings are added when you have stopped typing for 1.5 seconds.
 - On save asks the AL server directly. VS Code asks every installed extension for quick fixes, which took up to 10 times
   longer next to other AL extensions.
+- When many usings are missing, for example after a paste, on save asks AL once for all objects of a type instead of name by
+  name.
 
 ## 0.2.0
 
