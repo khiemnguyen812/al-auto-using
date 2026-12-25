@@ -1,4 +1,4 @@
-# AL Auto Using
+# AL Add Usings
 
 In an AL project that uses namespaces, every object from another namespace needs a `using`. Forget it and the compiler
 reports errors such as `Enum 'Barcode Symbology 2D' is missing`, and the Quick Fix menu offers **Add 'using System.Text;'**,

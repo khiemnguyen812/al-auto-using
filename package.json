@@ -1,6 +1,6 @@
 {
   "name": "al-add-usings",
-  "displayName": "AL Auto Using",
+  "displayName": "AL Add Usings",
   "description": "Add every missing 'using' to your AL files in one go: active file, folder, project or workspace.",
   "version": "0.2.0",
   "publisher": "khiemnguyen812",
