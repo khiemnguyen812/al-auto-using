@@ -39,12 +39,16 @@ const toPosition = ({ line, character }: vscode.Position): object => ({ line, ch
  * Lets the AL server load the names of all objects. It does that when it needs them for the first time, and then the first
  * question of a session takes about a second longer. A list of suggestions needs the same names, so ask for one. The
  * position has to be right before the name of an object.
+ *
+ * False when the server gave no names. It may still have to load the project.
  */
-export async function preloadNames(uri: vscode.Uri, position: vscode.Position): Promise<void> {
+export async function preloadNames(uri: vscode.Uri, position: vscode.Position): Promise<boolean> {
   try {
-    await requestFromServer('textDocument/completion', uri, { position: toPosition(position), context: { triggerKind: 1 } });
+    const params = { position: toPosition(position), context: { triggerKind: 1 } };
+    const list = (await requestFromServer('textDocument/completion', uri, params)) as { items?: unknown[] } | unknown[] | null;
+    return (Array.isArray(list) ? list : (list?.items ?? [])).length > 0;
   } catch {
-    // Then the first question takes longer.
+    return false;
   }
 }
 

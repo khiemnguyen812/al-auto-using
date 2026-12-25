@@ -21,12 +21,24 @@ function codeunit(parameters: string, usings: string[] = [], body = ''): string 
   return `namespace Fixture.Codeunits;\n\n${imports}codeunit 50106 "Fx Clean"\n{\n    procedure Touch(${parameters})\n    begin\n${body}    end;\n}\n`;
 }
 
+/** A codeunit with several members. */
+function unit(usings: string[], ...members: string[]): string {
+  const imports = usings.length > 0 ? `${usings.map((u) => `using ${u};\n`).join('')}\n` : '';
+  return `namespace Fixture.Codeunits;\n\n${imports}codeunit 50106 "Fx Clean"\n{\n${members.join('\n')}}\n`;
+}
+
+function procedure(name: string, { parameters = '', variables = '', body = '' }): string {
+  return `    procedure ${name}(${parameters})\n${variables && `    var\n        ${variables}\n`}    begin\n${body && `        ${body}\n`}    end;\n`;
+}
+
 const missingCount = (): number => ['AL0185', 'AL0118', 'AL0247'].reduce((sum, code) => sum + problems(FILE, code).length, 0);
 const onDisk = (): string => fs.readFileSync(FILE.fsPath, 'utf8');
 
-function setAddOnSave(on: boolean): Thenable<void> {
-  return vscode.workspace.getConfiguration('alAutoUsing').update('addOnSave', on, vscode.ConfigurationTarget.Workspace);
+function set(section: string, name: string, value: unknown): Thenable<void> {
+  return vscode.workspace.getConfiguration(section).update(name, value, vscode.ConfigurationTarget.Workspace);
 }
+
+const setAddOnSave = (on: boolean): Thenable<void> => set('alAutoUsing', 'addOnSave', on);
 
 async function type(doc: vscode.TextDocument, text: string): Promise<void> {
   const editor = await vscode.window.showTextDocument(doc);
@@ -88,10 +100,7 @@ function alClient(): AlClient {
   return al.exports.getLanguageClient();
 }
 
-/**
- * Runs a test with something between the extension and the AL server. The test has to use a name that no other test uses,
- * because the extension remembers answers for a minute.
- */
+/** Runs a test with something between the extension and the AL server. */
 async function withClient(handler: (ask: () => Promise<unknown>) => Promise<unknown>, test: () => Promise<void>): Promise<void> {
   const client = alClient();
   const real = client.sendRequest.bind(client);
@@ -227,6 +236,83 @@ describe('adding usings on save with the real AL language server', function () {
     assert.strictEqual(onDisk(), text);
   });
 
+  it('a pause before the closing quote of a name', async function () {
+    // The extension asks in the pause, and AL has no fix for a name without its closing quote.
+    const text = (usings: string[], quote: string): string => unit(usings, procedure('Touch', { body: `if 36 = Database::"Sales Header${quote}\n        then;` }));
+    const doc = await startWith(codeunit(''));
+    await type(doc, text([], ''));
+    await sleep(700);
+    await type(doc, text([], '"'));
+    const saved = await pressCtrlS(doc, ['Microsoft.Sales.Document']);
+    report('the closing quote came last', saved);
+    assert.strictEqual(onDisk(), text(['Microsoft.Sales.Document'], '"'));
+    assert.strictEqual(saved.saves, 1);
+    assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
+  });
+
+  it('a name that also stands where AL has no fix for it', async function () {
+    const inactive = `#if NEVER_DEFINED\n${procedure('Old', { parameters: 'var Hdr: Record "Sales Header"' })}#endif\n`;
+    const hidden = procedure('Hidden', { variables: '"Barcode Symbology": Option A,B;', body: 'if "Barcode Symbology" = "Barcode Symbology"::A then;' });
+    const parameters = 'var Hdr: Record "Sales Header"';
+    const missing = [procedure('One', { parameters }), procedure('Two', { body: 'Message(Format("Barcode Symbology"::Code39));' })];
+    const usings = ['Microsoft.Sales.Document', TEXT];
+    const doc = await startWith(unit([], inactive, hidden));
+    await type(doc, unit([], inactive, hidden, ...missing));
+    const saved = await pressCtrlS(doc, usings);
+    report('inactive code and a variable above', saved);
+    assert.strictEqual(onDisk(), unit(usings, inactive, hidden, ...missing));
+    assert.strictEqual(saved.saves, 1);
+    assert.ok(saved.elapsed < LIMIT_MS, `took ${saved.elapsed} ms`);
+
+    // The same when AL has reported the errors, and they are not where the names stand first.
+    await type(doc, unit([], inactive, hidden, ...missing));
+    await waitForError();
+    await pressCtrlS(doc, usings);
+    assert.strictEqual(onDisk(), unit(usings, inactive, hidden, ...missing));
+  });
+
+  it('a variable that is declared after it was used does not get a using', async function () {
+    const body = 'if "Barcode Symbology" = "Barcode Symbology"::A then;';
+    const doc = await startWith(codeunit(''));
+    await type(doc, unit([], procedure('Touch', { body })));
+    await sleep(700); // By now the extension knows that there is a using for this name.
+    const text = unit([], procedure('Touch', { variables: '"Barcode Symbology": Option A,B;', body }));
+    await type(doc, text);
+    await pressCtrlS(doc, [], 3_000);
+    assert.strictEqual(onDisk(), text);
+  });
+
+  it('leaves alone what the setting diagnosticCodes leaves out', async function () {
+    const text = (usings: string[]): string => unit(usings, procedure('Touch', { parameters: 'Symbology: Enum "Barcode Symbology"', body: 'if 18 = Database::Customer then;' }));
+    const doc = await startWith(codeunit(''));
+    await set('alAutoUsing', 'diagnosticCodes', ['AL0185']);
+    try {
+      await type(doc, text([]));
+      await pressCtrlS(doc, [TEXT], 3_000);
+      assert.strictEqual(onDisk(), text([TEXT]));
+    } finally {
+      await set('alAutoUsing', 'diagnosticCodes', undefined);
+    }
+  });
+
+  it('files.autoSave: a pause in the middle of a name does not add a using for half the name', async function () {
+    const doc = await startWith(codeunit(''));
+    await set('files', 'autoSave', 'afterDelay');
+    try {
+      await type(doc, codeunit('var Line: Record Item'));
+      await waitFor('the automatic save', () => !doc.isDirty, 5_000, 10);
+      await sleep(500);
+      const parameters = 'var Line: Record "Item Journal Line"';
+      await type(doc, codeunit(parameters));
+      const usings = ['Microsoft.Inventory.Journal'];
+      await waitFor('the using to be saved', () => onDisk() !== codeunit('var Line: Record Item') && onDisk().includes('using '), 10_000, 50);
+      await sleep(2_000);
+      assert.strictEqual(onDisk(), codeunit(parameters, usings));
+    } finally {
+      await set('files', 'autoSave', undefined);
+    }
+  });
+
   it('finds every form of reference before AL reports it', async function () {
     const doc = await startWith(codeunit(''));
     const forms: Record<string, string[]> = {
@@ -291,6 +377,37 @@ describe('adding usings on save with the real AL language server', function () {
       },
     );
     await vscode.commands.executeCommand('workbench.action.files.revert');
+  });
+
+  it('typing on right after Ctrl+S: the using is added, and the new text is not saved', async function () {
+    const parameters = 'var Res: Record Resource';
+    const doc = await startWith(codeunit(''));
+    let saves = 0;
+    const listener = vscode.workspace.onDidSaveTextDocument((saved) => saved === doc && saves++);
+    try {
+      await withClient(
+        (ask) => sleep(400).then(ask),
+        async () => {
+          await type(doc, codeunit(parameters));
+          const save = vscode.commands.executeCommand('workbench.action.files.save');
+          await sleep(150); // The save is waiting for the answer now.
+          const editor = vscode.window.activeTextEditor as vscode.TextEditor;
+          for (const letter of '// typing on') {
+            await editor.edit((edit) => edit.insert(doc.lineAt(doc.lineCount - 1).range.end, letter), { undoStopBefore: false, undoStopAfter: false });
+            await sleep(80);
+          }
+          await save;
+          await waitFor('the using to be added', () => doc.getText().includes('using Microsoft.Projects.Resources.Resource;'), 20_000, 10);
+          await sleep(1_500);
+          assert.strictEqual(doc.getText(), `${codeunit(parameters, ['Microsoft.Projects.Resources.Resource'])}// typing on`);
+          assert.strictEqual(saves, 1, 'only the user saved the file');
+          assert.ok(doc.isDirty, 'the new text must not be saved');
+        },
+      );
+    } finally {
+      listener.dispose();
+      await vscode.commands.executeCommand('workbench.action.files.revert');
+    }
   });
 
   it('without direct access to the AL server the questions go through VS Code', async function () {

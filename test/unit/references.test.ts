@@ -55,6 +55,8 @@ describe('findReferences', () => {
     expect(keys('    CalcFormula = sum("Cust. Ledger Entry".Amount where("Customer No." = field("No.")));')).toEqual([
       'table|cust. ledger entry',
     ]);
+    expect(keys('    TableRelation = Field."No." where(TableNo = field("Table ID"), Type = const(Code), Class = filter(Normal));')).toEqual(['table|field']);
+    expect(keys('    CalcFormula = lookup(Field."Field Caption" where(TableNo = field("Table ID"), "No." = field("Field ID")));')).toEqual(['table|field']);
     expect(keys(`    Permissions = tabledata Customer = R,
                   codeunit "Sales-Post" = X;`)).toEqual(['table|customer', 'codeunit|sales-post']);
     expect(keys('    RunObject = page "Customer List";')).toEqual(['page|customer list']);
@@ -90,9 +92,22 @@ describe('findReferences', () => {
 
   it('gives the position of the word and the name, also below a block comment and with CRLF', () => {
     expect(findReferences('/* a\r\n b */ x: Record Customer;\r\n  y: Page\r\n    "Customer Card";')).toEqual([
-      { key: 'table|customer', line: 1, start: 9, end: 24 },
-      { key: 'page|customer card', line: 3, start: 4, end: 19 },
+      { key: 'table|customer', name: 'customer', code: 'AL0185', line: 1, start: 9, end: 24 },
+      { key: 'page|customer card', name: 'customer card', code: 'AL0185', line: 3, start: 4, end: 19 },
     ]);
+  });
+
+  it('knows what AL reports for each form', () => {
+    const codes = (text: string): string[] => findReferences(text).map((r) => r.code);
+    expect(codes('C: Record Customer; I: Interface "Price Source"; SourceTable = Customer; part(Lines; "Sales Lines")')).toEqual(Array(4).fill('AL0185'));
+    expect(codes('x := Database::Customer; y := "Barcode Symbology"::Code39;')).toEqual(['AL0118', 'AL0118']);
+    expect(codes('tableextension 50100 "Fx" extends Customer')).toEqual(['AL0247']);
+    expect(codes('enum 50100 "Fx" implements "Price Source"')).toEqual(['AL0185']);
+  });
+
+  it('skips comments, strings and directives', () => {
+    expect(keys(`#region Codeunit "Sales-Post"\n#pragma warning disable AL0432 // Record Vendor\n/* Record Item */ T := 'Record Customer';\n#endregion`)).toEqual([]);
+    expect(keys('#if not CLEAN25\n    A: Record Customer;\n#endif')).toEqual(['table|customer']);
   });
 
   it('is not confused by text that is still being typed', () => {
@@ -102,51 +117,76 @@ describe('findReferences', () => {
     expect(keys('x := Database::')).toEqual([]);
     expect(keys('extends')).toEqual([]);
     expect(keys('/* never closed Record Customer')).toEqual([]);
+    // The `;` of the property is not there yet.
+    expect(keys('SourceTable = Customer\n layout { area(content) { part(Lines; "Sales Lines") { } } }')).toEqual(['table|customer', 'page|sales lines']);
+  });
+
+  it('stays quick for a text that makes no sense', () => {
+    for (const piece of ['SourceTable = ', 'TableRelation = if (', 'extends a, ', '::', 'Enum::x::', "'", '"', '/*']) {
+      const startedAt = performance.now();
+      findReferences(piece.repeat(50_000));
+      expect(performance.now() - startedAt, piece).toBeLessThan(1_000);
+    }
   });
 });
 
 describe('uncheckedReferences', () => {
-  const file = (usings: string[], body: string): string =>
-    `namespace Fx;\n\n${usings.map((u) => `using ${u};\n`).join('')}\ncodeunit 50100 "Fx"\n{\n${body}\n}\n`;
-  const fresh = (before: string, now: string, open: string[] = []): string[] =>
-    uncheckedReferences(before, now, new Set(open)).map((r) => r.key);
+  const file = (usings: string[], ...body: string[]): string =>
+    `namespace Fx;\n\n${usings.map((u) => `using ${u};\n`).join('')}\ncodeunit 50100 "Fx"\n{\n${body.join('\n')}\n}\n`;
+  const fresh = (before: string, now: string, open: string[] = []): string[] => [...uncheckedReferences(before, now, new Set(open)).keys()];
+  const places = (before: string, now: string, key: string, open: string[] = []): number[] | undefined =>
+    uncheckedReferences(before, now, new Set(open)).get(key)?.map((r) => r.line);
 
-  it('is empty when no object name was added', () => {
-    const before = file(['A.B'], 'procedure T(C: Record Customer)');
+  const customer = 'procedure A(C: Record Customer)';
+  const vendor = 'procedure B(V: Record Vendor)';
+
+  it('is empty when no line with an object name was changed', () => {
+    const before = file(['A.B'], customer, vendor);
     expect(fresh(before, before)).toEqual([]);
-    expect(fresh(before, before.replace('procedure T', 'procedure Renamed'))).toEqual([]);
-    expect(fresh(before, before.replace('Record Customer', 'Record Customer; D: Record Customer'))).toEqual([]);
+    expect(fresh(before, file(['A.B'], '// one line more', customer, vendor))).toEqual([]);
+    expect(fresh(before, file(['A.B'], vendor, customer))).toEqual([]);
+    expect(fresh(before, file(['A.B'], customer))).toEqual([]);
   });
 
-  it('lists each new name once', () => {
-    const before = file([], 'procedure T(C: Record Customer)');
-    const now = file([], 'procedure T(C: Record Customer; V: Record Vendor; W: Record vendor; I: Record "Item")');
-    expect(fresh(before, now)).toEqual(['table|vendor', 'table|item']);
+  it('lists the names in a line that was typed or changed', () => {
+    const before = file([], customer);
+    expect(fresh(before, file([], customer, vendor))).toEqual(['table|vendor']);
+    expect(fresh(before, file([], 'procedure A(C: Record Customer; I: Record "Item"; W: Record item)'))).toEqual(['table|customer', 'table|item']);
   });
 
-  it('lists a name AL complained about where it is now, and not when it is gone', () => {
-    const before = file([], 'procedure T(C: Record Customer; V: Record Vendor)');
-    const moved = file([], '// one line more\nprocedure T(V: Record Vendor; C: Record Customer)');
-    expect(uncheckedReferences(before, moved, new Set(['table|customer']))).toEqual([
-      { key: 'table|customer', line: 6, start: 33, end: 48 },
-    ]);
-    const gone = file([], '// Record Customer\nprocedure T(V: Record Vendor)');
-    expect(fresh(before, gone, ['table|customer'])).toEqual([]);
+  it('lists every place where a new name stands', () => {
+    const before = file([]);
+    expect(places(before, file([], customer, vendor, customer), 'table|customer')).toEqual([5, 7]);
+  });
+
+  it('knows where a name was typed that the file already had, for example in inactive code', () => {
+    const inactive = ['#if OLD', 'procedure Old(C: Record Customer)', '#endif'];
+    expect(places(file([], ...inactive), file([], ...inactive, customer), 'table|customer')).toEqual([8]);
+  });
+
+  it('lists a name AL complained about everywhere it stands now, and not when it is gone', () => {
+    const before = file([], customer, vendor);
+    const moved = file([], '// one line more', vendor, customer, 'if Database::Customer = 18 then;');
+    expect(places(before, moved, 'table|customer', ['table|customer'])).toEqual([7, 8]);
+    expect(fresh(before, file([], '// Record Customer', vendor), ['table|customer'])).toEqual([]);
   });
 
   it('lists every name when a using was removed or replaced', () => {
-    const body = 'procedure T(C: Record Customer; V: Record Vendor)';
-    expect(fresh(file(['A.B', 'A.C'], body), file(['A.B'], body))).toEqual(['table|customer', 'table|vendor']);
-    expect(fresh(file(['A.B'], body), file(['A.D'], body))).toEqual(['table|customer', 'table|vendor']);
+    expect(fresh(file(['A.B', 'A.C'], customer, vendor), file(['A.B'], customer, vendor))).toEqual(['table|customer', 'table|vendor']);
+    expect(fresh(file(['A.B'], customer, vendor), file(['A.D'], customer, vendor))).toEqual(['table|customer', 'table|vendor']);
   });
 
   it('lists every name when the namespace of the file changed', () => {
-    const before = file([], 'procedure T(C: Record Customer)');
+    const before = file([], customer);
     expect(fresh(before, before.replace('namespace Fx;', 'namespace Fy;'))).toEqual(['table|customer']);
   });
 
   it('does not ask again because a using was added, moved or requoted', () => {
-    const body = 'procedure T(C: Record Customer)';
-    expect(fresh(file(['A.B'], body), file(['A.C', 'a."B"'], body))).toEqual([]);
+    expect(fresh(file(['A.B'], customer), file(['A.C', 'a."B"'], customer))).toEqual([]);
+  });
+
+  it('does not mind another kind of line break', () => {
+    const before = file([], customer);
+    expect(fresh(before, before.replace(/\n/g, '\r\n'))).toEqual([]);
   });
 });

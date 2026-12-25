@@ -12,6 +12,10 @@ import { nameKey, parseHeader } from './usings';
 export interface Reference {
   /** Type and name of the object, for example `table|customer`. The same key needs the same using. */
   key: string;
+  /** The name as it is written here, in lower case and without the quotes around it. */
+  name: string;
+  /** What AL reports here when the using is missing, see `DEFAULT_DIAGNOSTIC_CODES`. */
+  code: string;
   line: number;
   start: number;
   end: number;
@@ -51,8 +55,10 @@ const NAME_PROPERTIES = typeByWord({
 });
 /** `Enum::Color.Ordinals()`: here the name in front of the dot is not a namespace. */
 const ENUM_METHODS = new Set(['frominteger', 'names', 'ordinals']);
-/** Words inside the value of a property that are not names. */
-const VALUE_WORDS = new Set('if else where const field filter sum lookup count exist average min max true false'.split(' '));
+/** What ends the value of a property. */
+const VALUE_ENDS = new Set([';', '{', '}']);
+/** Words that can stand where a name is expected in the value of a property. `field` is not one of them: there is a table `Field`. */
+const VALUE_WORDS = new Set('if else where sum lookup count exist average min max'.split(' '));
 
 type Kind = 'word' | 'quoted' | 'other';
 
@@ -65,8 +71,8 @@ interface Token {
   end: number;
 }
 
-// Comments, string literals, quoted names, words, `::`, and any other single character.
-const TOKEN_RE = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^'\r\n]|'')*'?|"(?:[^"\r\n]|"")*"?|[\p{L}\p{N}_]+|::|\r\n|\n|\r|[^\s]/gu;
+// Comments, directives (`#if`, `#region`), string literals, quoted names, words, `::`, and any other single character.
+const TOKEN_RE = /(?:\/\/|#)[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^'\r\n]|'')*'?|"(?:[^"\r\n]|"")*"?|[\p{L}\p{N}_]+|::|\r\n|\n|\r|[^\s]/gu;
 
 function tokenize(text: string): Token[] {
   const tokens: Token[] = [];
@@ -83,7 +89,7 @@ function tokenize(text: string): Token[] {
         line++;
         lineStart = at + lineBreak.index + lineBreak[0].length;
       }
-    } else if (!raw.startsWith('//')) {
+    } else if (!raw.startsWith('//') && !raw.startsWith('#')) {
       const kind: Kind = raw.startsWith('"') ? 'quoted' : /^[\p{L}_]/u.test(raw) ? 'word' : 'other';
       const start = at - lineStart;
       tokens.push({ kind, text: kind === 'word' ? raw.toLowerCase() : raw, line, start, end: start + raw.length });
@@ -102,12 +108,16 @@ export function findReferences(text: string): Reference[] {
     return kind === 'word' || kind === 'quoted';
   };
   /** Adds the name at `index`. The range starts at `from` when that word is on the same line. */
-  const add = (type: string, index: number, from = index): void => {
+  const add = (type: string, index: number, code = 'AL0185', from = index): void => {
     const name = tokens[index] as Token;
     const first = tokens[from] as Token;
-    found.push({ key: `${type}|${nameKey(name.text)}`, line: name.line, start: first.line === name.line ? first.start : name.start, end: name.end });
+    const start = first.line === name.line ? first.start : name.start;
+    const written = name.text.toLowerCase().replace(/^"|"$/g, '');
+    found.push({ key: `${type}|${nameKey(name.text)}`, name: written, code, line: name.line, start, end: name.end });
   };
 
+  /** Where the value of the last property ends. A property inside the value of another one is not looked at again. */
+  let valueEnd = 0;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i] as Token;
     if (token.kind === 'other') continue;
@@ -117,21 +127,23 @@ export function findReferences(text: string): Reference[] {
       // `Rec.Status::Open` is a field and `X::Codeunit::Y` was handled at `X`.
       if (at(i - 1) === '.' || at(i - 1) === '::') continue;
       const type = SCOPE_WORDS.get(word);
-      if (!type) add('enum', i);
-      else if (isName(i + 2) && (at(i + 3) !== '.' || ENUM_METHODS.has(at(i + 4) ?? ''))) add(type, i + 2);
+      if (!type) add('enum', i, 'AL0118');
+      else if (isName(i + 2) && (at(i + 3) !== '.' || ENUM_METHODS.has(at(i + 4) ?? ''))) add(type, i + 2, 'AL0118');
     } else if (TYPE_WORDS.has(word) && isName(i + 1)) {
       // `Record Microsoft.Sales.Customer.Customer` names the namespace itself.
-      if (at(i - 1) !== '.' && at(i - 1) !== '::' && at(i + 2) !== '.') add(TYPE_WORDS.get(word) as string, i + 1, i);
+      if (at(i - 1) !== '.' && at(i - 1) !== '::' && at(i + 2) !== '.') add(TYPE_WORDS.get(word) as string, i + 1, 'AL0185', i);
     } else if (LIST_WORDS.has(word) && isName(i + 1)) {
       for (let n = i + 1; isName(n); n += 2) {
-        add(LIST_WORDS.get(word) as string, n);
+        add(LIST_WORDS.get(word) as string, n, word === 'implements' ? 'AL0185' : 'AL0247');
         if (at(n + 1) !== ',') break;
       }
     } else if (PART_WORDS.has(word) && at(i + 1) === '(' && at(i + 3) === ';' && isName(i + 4)) {
       add(PART_WORDS.get(word) as string, i + 4);
-    } else if (NAME_PROPERTIES.has(word) && at(i + 1) === '=') {
+    } else if (i >= valueEnd && NAME_PROPERTIES.has(word) && at(i + 1) === '=') {
       let depth = 0;
-      for (let n = i + 2; n < tokens.length && at(n) !== ';'; n++) {
+      // While the `;` is not typed yet, the value ends at the next brace.
+      for (valueEnd = i + 2; valueEnd < tokens.length && !VALUE_ENDS.has(at(valueEnd) as string); valueEnd++) {
+        const n = valueEnd;
         const before = at(n - 1);
         if (at(n) === '(') depth++;
         else if (at(n) === ')') depth--;
@@ -157,15 +169,20 @@ export function losesImport(before: string, now: string): boolean {
   return importsOf(before).some((name) => !imports.has(name));
 }
 
-/** The names in `now` that may need a using, one per key. `before` has been checked, and the names in `open` were not fine. */
-export function uncheckedReferences(before: string, now: string, open: { has(key: string): boolean }): Reference[] {
-  const checked = losesImport(before, now) ? [] : findReferences(before).map((r) => r.key);
-  const done = new Set(checked.filter((key) => !open.has(key)));
-  const unchecked: Reference[] = [];
+/**
+ * The names in `now` that may need a using, and where they stand: the names in a line that is not in `before`, which has
+ * been checked, and those in `open`, which were not fine.
+ */
+export function uncheckedReferences(before: string, now: string, open: { has(key: string): boolean }): Map<string, Reference[]> {
+  const linesOf = (text: string): string[] => text.split(/\r\n|\n|\r/);
+  const checked = new Set(losesImport(before, now) ? [] : linesOf(before));
+  const lines = linesOf(now);
+  const unchecked = new Map<string, Reference[]>();
   for (const reference of findReferences(now)) {
-    if (done.has(reference.key)) continue;
-    done.add(reference.key);
-    unchecked.push(reference);
+    if (checked.has(lines[reference.line] as string) && !open.has(reference.key)) continue;
+    const places = unchecked.get(reference.key);
+    if (places) places.push(reference);
+    else unchecked.set(reference.key, [reference]);
   }
   return unchecked;
 }
